@@ -24,7 +24,7 @@ public class CameraSensor : MonoBehaviour {
 	// 完成后由 GPU 直接拷出,无停顿)→ 主线程只做 RGBA→RGB 拷包 → JPEG 编码
 	// 挪到工作线程(stb) → GetImageBytes 永远立即返回最近一帧。
 	// 回退:首帧/请求出错/库缺失时走旧同步路径(ReadPixels+EncodeToJPG)。
-	const int JPG_QUALITY = 75; // 与 Unity EncodeToJPG 默认一致,保持码率可比
+	public int jpegQuality = 90; // 预览画质优先:默认 90(cam_config jpeg_quality 键可覆盖,1-100;旧行为 q75)
 
 	byte[] lastJpg;
 	int lastJpgLen;         // lastJpg 的有效长度(缓冲容量可能大于内容)
@@ -39,7 +39,8 @@ public class CameraSensor : MonoBehaviour {
 	bool fallbackLogged;
 	Thread encodeThread;
 	readonly ManualResetEventSlim encodeWake = new ManualResetEventSlim(false);
-	readonly Queue<(byte[] rgb, int kick)> jobs = new Queue<(byte[] rgb, int kick)>();
+	readonly Queue<(byte[] rgb, int w, int h, int kick)> jobs = new Queue<(byte[] rgb, int w, int h, int kick)>();
+
 	readonly object jobsLock = new object();
 	readonly Queue<byte[]> bufferPool = new Queue<byte[]>();
 	volatile bool running = true;
@@ -142,6 +143,15 @@ public class CameraSensor : MonoBehaviour {
 				// readback 原始数据是 bottom-up(UV 原点在左下),ReadPixels 是
 				// top-down——逐行翻转,否则画面上下颠倒。
 				NativeArray<byte> rgba = pendingReq.GetData<byte>();
+				// 分辨率切换竞态:SetCamConfig 重建目标纹理时,上一尺寸的旧回读
+				// 可能携带旧尺寸缓冲完成——长度校验不符则丢弃该陈旧请求,
+				// 否则按新 width/height 遍历旧缓冲越界(实测 120x160→1280x960
+				// 首帧后原生 SEGV,崩溃栈落在 CameraSensor.Tick)。
+				if (rgba.Length < width * height * 4)
+				{
+					pendingReq = default;
+					return;
+				}
 				byte[] rgb = RentBuffer();
 				bool gray = (depth == 1);
 				for (int y = 0; y < height; y++)
@@ -168,7 +178,7 @@ public class CameraSensor : MonoBehaviour {
 					jpg = EncodeOnMainThread(rgb); // 无原生库:主线程编码(仍无 GPU 停顿)
 				else
 				{
-					lock (jobsLock) { jobs.Enqueue((rgb, doneKick)); }
+					lock (jobsLock) { jobs.Enqueue((rgb, width, height, doneKick)); }
 					encodeWake.Set();
 					EnsureEncodeThread();
 				}
@@ -241,15 +251,15 @@ public class CameraSensor : MonoBehaviour {
 			while (true)
 			{
 				byte[] rgb = null;
-				int rgbKick = 0;
+				int jobW = 0, jobH = 0, rgbKick = 0;
 				lock (jobsLock)
 				{
 					if (jobs.Count == 0) break;
-					(rgb, rgbKick) = jobs.Dequeue();
+					(rgb, jobW, jobH, rgbKick) = jobs.Dequeue();
 				}
 				// 双缓冲:编码写 jpgBack,完成后与已发布的 lastJpg 交换,
 				// 全程无每帧 byte[] 分配(dst 不足时 EncodeInto 才扩容,随内容收敛)。
-				int len = StbJpeg.EncodeInto(rgb, width, height, JPG_QUALITY, ref jpgBack);
+				int len = StbJpeg.EncodeInto(rgb, jobW, jobH, jpegQuality, ref jpgBack);
 				if (len > 0)
 					lock (jpgLock)
 					{
@@ -268,7 +278,7 @@ public class CameraSensor : MonoBehaviour {
 		{
 			tex.LoadRawTextureData(rgb);
 			tex.Apply();
-			return tex.EncodeToJPG(JPG_QUALITY);
+			return tex.EncodeToJPG(jpegQuality);
 		}
 		finally
 		{
@@ -366,7 +376,7 @@ public class CameraSensor : MonoBehaviour {
 				return System.Convert.ToBase64CharArray(lastJpg, 0, lastJpgLen, outChars, 0);
 		}
 		// 首帧未就绪:同步回退(一次性,走旧分配路径)
-		byte[] jpg = GetImage().EncodeToJPG(JPG_QUALITY);
+		byte[] jpg = GetImage().EncodeToJPG(jpegQuality);
 		return System.Convert.ToBase64CharArray(jpg, 0, jpg.Length, outChars, 0);
 	}
 }
