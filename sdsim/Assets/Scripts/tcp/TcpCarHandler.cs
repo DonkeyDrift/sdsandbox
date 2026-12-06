@@ -23,6 +23,9 @@ namespace tk
         // Sensors
         public CameraSensor camSensor;
         public CameraSensor camSensorB;
+        // B 相机只在收到 cam_config_b 后才采集/发送(未配置时其默认 120×160
+        // 的 imageb 会让客户端拒收整帧,把源帧率钉死在 ~0.2fps,2026-12-06 实测)
+        bool camBConfigured = false;
         public Lidar lidar;
         public Odometry[] odom;
 
@@ -230,7 +233,7 @@ namespace tk
                 if (!TxBase64Image(camSensor)) { AbortTx(buf); SendTelemetryLegacy(); return; }
             }
 
-            if (camSensorB != null && camSensorB.gameObject.activeInHierarchy)
+            if (camBConfigured && camSensorB != null && camSensorB.gameObject.activeInHierarchy)
             {
                 TxAscii(",\"imageb\":");
                 if (!TxBase64Image(camSensorB)) { AbortTx(buf); SendTelemetryLegacy(); return; }
@@ -376,7 +379,7 @@ namespace tk
             if (camSensor.captureEnabled)
                 json.AddField("image", Convert.ToBase64String(camSensor.GetImageBytes()));
 
-            if (camSensorB != null && camSensorB.gameObject.activeInHierarchy)
+            if (camBConfigured && camSensorB != null && camSensorB.gameObject.activeInHierarchy)
             {
                 json.AddField("imageb", Convert.ToBase64String(camSensorB.GetImageBytes()));
             }
@@ -681,6 +684,7 @@ namespace tk
 
         void OnCamConfigB(JSONObject json)
         {
+            camBConfigured = true;
             ParseCamConfig(json, 1);
         }
 
@@ -704,14 +708,17 @@ namespace tk
             // 可选遥测推流帧率(默认 20 维持旧行为;>0 时覆盖 limitFPS)
             float fps = 0f;
             if (json.HasField("fps")) { fps = float.Parse(json.GetField("fps").str, CultureInfo.InvariantCulture.NumberFormat); }
+            // 可选 JPEG 质量键(1-100;默认 90 由 CameraSensor 兜底,>0 时覆盖)
+            int jpeg_quality = 0;
+            if (json.HasField("jpeg_quality")) { jpeg_quality = (int)NumField(json, "jpeg_quality", 0f); }
 
             if (carObj != null)
-                UnityMainThreadDispatcher.Instance().Enqueue(SetCamConfig(iCamera, fov, offset_x, offset_y, offset_z, rot_x, rot_y, rot_z, img_w, img_h, img_d, img_enc, fish_eye_x, fish_eye_y, fps));
+                UnityMainThreadDispatcher.Instance().Enqueue(SetCamConfig(iCamera, fov, offset_x, offset_y, offset_z, rot_x, rot_y, rot_z, img_w, img_h, img_d, img_enc, fish_eye_x, fish_eye_y, fps, jpeg_quality));
         }
 
         IEnumerator SetCamConfig(int iCamera, float fov, float offset_x, float offset_y, float offset_z, float rot_x,
             float rot_y, float rot_z, int img_w, int img_h, int img_d, string img_enc, float fish_eye_x, float fish_eye_y,
-            float fps = 0f)
+            float fps = 0f, int jpeg_quality = 0)
         {
             // cam_config 的 fps 键:遥测推流帧率。必须在主线程应用(发送节流在
             // Update 里读 limitFPS)。<=0 保持默认 20 不变,向后兼容。
@@ -746,6 +753,7 @@ namespace tk
 
             if (cam)
             {
+                if (jpeg_quality > 0) cam.jpegQuality = jpeg_quality;
                 cam.SetConfig(fov, offset_x, offset_y, offset_z, rot_x, rot_y, rot_z, img_w, img_h, img_d, img_enc);
 
                 Fisheye fe = cam.gameObject.GetComponent<Fisheye>();
@@ -1268,7 +1276,7 @@ namespace tk
 
             if (camSensor != null)
                 camSensor.Tick();
-            if (camSensorB != null)
+            if (camBConfigured && camSensorB != null)
                 camSensorB.Tick();
 
             if (!(ctlStepSec > 0f))

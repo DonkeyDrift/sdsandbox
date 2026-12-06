@@ -88,6 +88,9 @@ public class SandboxServer : MonoBehaviour
     // Start is called before the first frame update
     void Start()
     {
+        // 遥测发送节流挂在渲染循环:窗口被遮挡/后台时 macOS 会掐渲染帧率,
+        // 源出帧随之下跌(实测后台 ~12fps)。遥测服务器必须后台渲染保持节拍。
+        Application.runInBackground = true;
         CheckCommandLineConnectArgs();
 
         if (GlobalState.rlMode && !privateAPI)
