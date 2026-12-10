@@ -78,7 +78,7 @@ public class CarPath
 
     public PathNode GetNode(int index)
     {
-        if (index < nodes.Count)
+        if (index >= 0 && index < nodes.Count)
             return nodes[index];
 
         return null;
@@ -122,6 +122,14 @@ public class CarPath
 
     public bool GetCrossTrackErr(Vector3 pos, ref int iActiveSpan, ref float err, int lookAhead = 1)
     {
+        // 遥测热路径防护(2026-12-10):空/单节点轨道或 -1 的 iActiveSpan 会让
+        // % nodes.Count 除零、nodes[iActiveSpan] 负索引——每帧异常、该车遥测停摆。
+        if (nodes == null || nodes.Count < 2 || iActiveSpan < 0)
+        {
+            err = 0.0f;
+            return false;
+        }
+
         int nextIActiveSpan = (iActiveSpan + 1) % (nodes.Count);
         int aheadIActiveSpan = (iActiveSpan + lookAhead) % (nodes.Count);
 

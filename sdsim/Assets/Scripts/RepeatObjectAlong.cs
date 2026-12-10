@@ -35,9 +35,15 @@ public class RepeatObjectAlong : MonoBehaviour, IWaitCarPath
 
     public void Generate()
     {
-        if (pathManager != null && pathManager.carPath != null)
+        // 空路径时 centerNodes[0] 越界;某侧 0 落点时 (i+1)%Count 除零,
+        // 2026-12-10 防护。
+        if (pathManager == null || pathManager.carPath == null
+            || pathManager.carPath.centerNodes == null || pathManager.carPath.centerNodes.Count < 1)
         {
-
+            Debug.LogWarning("[RepeatObjectAlong] no path nodes; skipping generation");
+            return;
+        }
+        {
             if (xOffset.Length != meshesToRepeat.Length)
             {
                 xOffset = new float[meshesToRepeat.Length];
@@ -127,6 +133,9 @@ public class RepeatObjectAlong : MonoBehaviour, IWaitCarPath
 
             for (int iM = 0; iM < meshesToRepeat.Length; iM++)
             {
+                if (leftPositions[iM].Count == 0)
+                    continue; // 无落点侧跳过:(i+1)%0 会除零(2026-12-10 防护)
+
                 for (int i = 0; i < leftPositions[iM].Count; i++) // left side
                 {
 
@@ -147,6 +156,9 @@ public class RepeatObjectAlong : MonoBehaviour, IWaitCarPath
 
             for (int iM = 0; iM < meshesToRepeat.Length; iM++)
             {
+                if (rightPositions[iM].Count == 0)
+                    continue; // 无落点侧跳过:(i+1)%0 会除零(2026-12-10 防护)
+
                 for (int i = 0; i < rightPositions[iM].Count; i++) // right side
                 {
 

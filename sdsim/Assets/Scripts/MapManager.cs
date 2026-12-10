@@ -46,7 +46,15 @@ public class MapManager : MonoBehaviour
 		Vector3 minPos = minLimit.position;
 		Vector3 maxPos = maxLimit.position;
 		numXCells = (int)((maxPos.x - minPos.x) / cellSize); 
-		numZCells = (int)((maxPos.z - minPos.z) / cellSize); 
+		numZCells = (int)((maxPos.z - minPos.z) / cellSize);
+
+		// 退化格网防护:0 格时 map.cells[iX,iZ] 越界、dx/dz 除零(2026-12-10)。
+		if (numXCells <= 0 || numZCells <= 0)
+		{
+			Debug.LogWarning("[MapManager] invalid grid extent; skipping map generation");
+			return;
+		}
+
 		float dx = (maxPos.x - minPos.x) / (numXCells);	
 		float dz = (maxPos.z - minPos.z) / (numZCells);
 

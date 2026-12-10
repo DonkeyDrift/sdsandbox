@@ -26,6 +26,12 @@ public class RandAssetsChallenge : MonoBehaviour, IWaitCarPath
 
     public void Generate()
     {
+        // 空资源列表时 prefabList[0] 越界,2026-12-10 防护。
+        if (prefabList == null || prefabList.Length == 0)
+        {
+            Debug.LogWarning("[RandAssetsChallenge] prefabList is empty; skipping generation");
+            return;
+        }
         if (GlobalState.useSeed) { Random.InitState(GlobalState.seed); };
         GameObject[] randomList = new GameObject[numAssets];
         for (int i = 0; i < numAssets; i++) // pick some items from the prefab list and add them to the randomList array
@@ -89,7 +95,6 @@ public class RandAssetsChallenge : MonoBehaviour, IWaitCarPath
     public bool IsValid(CarPath path, Vector3 point)
     {
         int pathLength = path.centerNodes.Count;
-        float[] distances = new float[pathLength - 1];
 
         for (int i = 0; i < pathLength; i++)
         {
