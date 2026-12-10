@@ -53,6 +53,10 @@ public class CameraSensor : MonoBehaviour {
 	public int KickCount { get { return kickCount; } }
 	public volatile int LastCompletedFrame;
 
+	/// <summary>AsyncGPUReadback 出错/超时后永久回退同步路径;同步步进闸门
+	/// 依赖它判断能否用异步回读(2026-12-10 Linux Mesa 死锁修复)。</summary>
+	public bool ReadbackBroken { get { return readbackBroken; } }
+
 	/// <summary>最近一次采包耗时(ms,主线程段),TelemetryStats 用。</summary>
 	public float LastCaptureMs { get; private set; }
 
