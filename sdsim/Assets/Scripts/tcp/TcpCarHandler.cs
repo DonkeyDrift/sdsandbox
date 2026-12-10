@@ -1254,7 +1254,7 @@ namespace tk
 
         void KickSyncCapture()
         {
-            if (camSensor != null && camSensor.captureEnabled)
+            if (camSensor != null && camSensor.captureEnabled && !camSensor.ReadbackBroken)
             {
                 camSensor.KickReadbackNow();
                 syncKickedFrame = camSensor.KickCount;
@@ -1262,6 +1262,9 @@ namespace tk
             }
             else
             {
+                // AsyncGPUReadback 不可用/已回退时 KickReadbackNow 是 no-op,
+                // 同步闸门永不释放(2026-12-10 Linux Mesa 死锁)。直接发遥测:
+                // 图像由 GetLatestJpgBase64 内部的同步回退路径产出。
                 SendTelemetry();
             }
         }
