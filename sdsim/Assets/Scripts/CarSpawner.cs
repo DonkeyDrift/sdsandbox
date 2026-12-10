@@ -113,10 +113,13 @@ public class CarSpawner : MonoBehaviour
 
     public void RemoveAllCars()
     {
-        // Remove each car one by one
-        foreach (GameObject car in cars)
+        // 倒序索引删除:foreach 期间修改 cars 会使 List<T> 枚举器在第二次
+        // MoveNext 抛 InvalidOperationException(调用即崩)。同时按 RemoveCar
+        // 的同一映射清理分屏相机(i + (overheadCamera ? 1 : 0)),修正原先
+        // cameras[i+1] 与边界判断 cameras.Count > i 不一致的越界隐患。
+        for (int i = cars.Count - 1; i >= 0; i--)
         {
-            int i = cars.IndexOf(car);
+            GameObject car = cars[i];
 
             if (raceCameras != null)
             {
@@ -128,11 +131,12 @@ public class CarSpawner : MonoBehaviour
             }
 
             RemoveTimer(car);
-            cars.Remove(car);
+            cars.RemoveAt(i);
 
-            if (cameras.Count > i)
+            int iSplitScreenCam = i + (GlobalState.overheadCamera ? 1 : 0);
+            if (cameras.Count > iSplitScreenCam)
             {
-                GameObject SplitScreenCamGo = cameras[i + 1];
+                GameObject SplitScreenCamGo = cameras[iSplitScreenCam];
                 RemoveSplitScreenCam(SplitScreenCamGo);
             }
             GameObject.Destroy(car);
