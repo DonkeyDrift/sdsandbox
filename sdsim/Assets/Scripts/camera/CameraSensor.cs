@@ -58,12 +58,15 @@ public class CameraSensor : MonoBehaviour {
 
 	public void SetConfig(float fov, float offset_x, float offset_y, float offset_z, float rot_x, float rot_y, float rot_z, int img_w, int img_h, int img_d, string _img_enc)
 	{
-		if (img_d != 0)
+		// 协议语义 0=保持不变;负值/NaN 来自网络时必须忽略,否则负尺寸会让
+		// Texture2D 构造失败、stb 按巨大无符号尺寸编码(原生越界读),
+		// 客户端所有帧图像不可解码(2026-12-10 实测 img_w=-100 复现)。
+		if (img_d > 0)
 		{
 			depth = img_d;
 		}
 
-		if (img_w != 0 && img_h != 0)
+		if (img_w > 0 && img_h > 0)
 		{
 			width = img_w;
 			height = img_h;
