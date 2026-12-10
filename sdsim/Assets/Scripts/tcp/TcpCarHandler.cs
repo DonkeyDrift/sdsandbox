@@ -223,7 +223,13 @@ namespace tk
             _txLen = 0;
             _txOverflow = false;
 
-            TxAscii("{\"msg_type\":\"telemetry\"");
+            // 异常路径必须归还租用缓冲:lidar 等字段异常逃逸若不归还,会把发送池的
+            // 8 块缓冲永久占满、遥测彻底停摆(2026-12-10 加固)。已提交发送的缓冲
+            // 由池的完成回调归还,不得二次归还。
+            bool committed = false;
+            try
+            {
+                TxAscii("{\"msg_type\":\"telemetry\"");
             TxAscii(",\"steering_angle\":"); TxNum(car.GetSteering() / steer_to_angle);
             TxAscii(",\"throttle\":"); TxNum(car.GetThrottle());
 
@@ -319,8 +325,18 @@ namespace tk
                 return;
             }
 
-            if (!client.SendRaw(buf, _txLen))
+            committed = client.SendRaw(buf, _txLen);
+            if (!committed)
                 _txDrops++;
+            }
+            finally
+            {
+                // 异常路径归还租用缓冲(lidar 等字段异常逃逸时不归还会永久占满发送池)
+                if (!committed && _txBuf != null)
+                    client.ReturnSendBuffer(_txBuf);
+                _txBuf = null;
+                _txLen = 0;
+            }
         }
 
         // ---- 零分配遥测拼包 ----

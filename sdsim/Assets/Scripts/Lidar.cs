@@ -86,6 +86,18 @@ public class Lidar : MonoBehaviour
 
     int collMask = 0;
 
+    // 网络配置护栏(2026-12-10 加固):lidar_config 直接来自 socket,无任何校验时
+    // degPerSweepInc=0 会让 (int)(360/0) 转出负长度数组、每帧异常;0.01° 会让
+    // 每帧分配 36000+ 点并逐个 PerlinNoise,主线程直接卡死。下限 0.1°/层数上限
+    // 64 把每帧点数组约束在合理范围,非法值回退默认。
+    const float MIN_DEG_PER_SWEEP_INC = 0.1f;
+    const int MAX_SWEEP_LEVELS = 64;
+
+    static float SanitizeFloat(float v, float fallback)
+    {
+        return (float.IsNaN(v) || float.IsInfinity(v)) ? fallback : v;
+    }
+
     void Awake()
     {
         pointArr = new LidarPointArray();
@@ -106,11 +118,18 @@ public class Lidar : MonoBehaviour
     public void SetConfig(float offset_x, float offset_y, float offset_z, float rot_x,
         float _degPerSweepInc, float _degAngDown, float _degAngDelta, float _maxRange, float _noise, int _numSweepsLevels)
     {
+        if (float.IsNaN(_degPerSweepInc) || float.IsInfinity(_degPerSweepInc) || _degPerSweepInc < MIN_DEG_PER_SWEEP_INC)
+            _degPerSweepInc = 2f;
+        if (_numSweepsLevels < 1)
+            _numSweepsLevels = 1;
+        else if (_numSweepsLevels > MAX_SWEEP_LEVELS)
+            _numSweepsLevels = MAX_SWEEP_LEVELS;
+
         degPerSweepInc = _degPerSweepInc;
-        degAngDown = _degAngDown;
-        degAngDelta = _degAngDelta;
-        maxRange = _maxRange;
-        noise = _noise;
+        degAngDown = SanitizeFloat(_degAngDown, 0f);
+        degAngDelta = SanitizeFloat(_degAngDelta, -1f);
+        maxRange = SanitizeFloat(_maxRange, 50f);
+        noise = SanitizeFloat(_noise, 0.2f);
         numSweepsLevels = _numSweepsLevels;
 
         if (offset_x != 0.0f || offset_y != 0.0f || offset_z != 0.0f)
@@ -120,7 +139,7 @@ public class Lidar : MonoBehaviour
             transform.localEulerAngles = new Vector3(rot_x, 0.0f, 0.0f);
 
         pointArr = new LidarPointArray();
-        pointArr.Init((int)(360 / degPerSweepInc * numSweepsLevels));
+        pointArr.Init((int)(360 / degPerSweepInc) * numSweepsLevels);
     }
 
     public JSONObject GetOutputAsJson()
@@ -149,8 +168,17 @@ public class Lidar : MonoBehaviour
     public LidarPointArray GetOutput()
     {
         int numSweep = (int)(360 / degPerSweepInc);
-        pointArr = new LidarPointArray();
-        pointArr.Init(numSweep * numSweepsLevels);
+
+        // 复用点数组:仅在尺寸变化时重建。原实现每帧 new 数组,分辨率提高后
+        // 每帧巨额分配;复用前必须清空旧命中,否则上一帧的残余点会作为幽灵点
+        // 重复上报(2026-12-10 加固)。
+        if (pointArr == null || pointArr.points == null || pointArr.points.Length != numSweep * numSweepsLevels)
+        {
+            pointArr = new LidarPointArray();
+            pointArr.Init(numSweep * numSweepsLevels);
+        }
+        for (int iClear = 0; iClear < pointArr.points.Length; iClear++)
+            pointArr.points[iClear] = null;
 
         Ray ray = new Ray(transform.position, transform.forward);
         RaycastHit hit;

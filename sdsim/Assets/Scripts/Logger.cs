@@ -105,6 +105,13 @@ public class Logger : MonoBehaviour {
 
 	Thread thread;
 
+	// 保存线程唤醒事件与退出标志:替代忙转与 thread.Abort()。空队列时线程
+	// 阻塞在 Wait 上,不再烧满一个核(2026-12-10 修正;原 while(true) 空转
+	// 使每辆车常驻一条 100% CPU 线程,关闭录制也照转)。
+	readonly ManualResetEventSlim saverWake = new ManualResetEventSlim(false);
+	volatile bool saverRunning = false;
+	bool awakeInitialized = false;
+
     string GetLogPath()
     {
         if(GlobalState.log_path != "default")
@@ -116,6 +123,12 @@ public class Logger : MonoBehaviour {
 	void Awake()
 	{
 		car = carObj.GetComponent<ICar>();
+
+		// SetActive(false→true) 会再次走 Awake:不重复打开 writer/启动保存线程,
+		// 否则同路径文件句柄与线程越攒越多(2026-12-10 加固)。
+		if (awakeInitialized)
+			return;
+		awakeInitialized = true;
 
 		if(bDoLog && car != null)
 		{
@@ -155,6 +168,7 @@ public class Logger : MonoBehaviour {
 
         imagesToSave = new List<ImageSaveJob>();
 
+		saverRunning = true;
 		thread = new Thread(SaverThread);
 		thread.Start();
 	}
@@ -318,33 +332,32 @@ public class Logger : MonoBehaviour {
             lock (this)
             {
                 imagesToSave.Add(ij);
+                saverWake.Set();
             }
         }
     }
 
     public void SaverThread()
 	{
-		while(true)
+		while(saverRunning)
 		{
-			int count = 0;
+			saverWake.Wait();
+			saverWake.Reset();
 
-			lock(this)
+			while(true)
 			{
-				count = imagesToSave.Count; 
-			}
-
-			if(count > 0)
-			{
-				ImageSaveJob ij = imagesToSave[0];
-
-                //Debug.Log("saving: " + ij.filename);
-
-                File.WriteAllBytes(ij.filename, ij.bytes);
+				ImageSaveJob ij = null;
 
 				lock(this)
 				{
+					if(imagesToSave.Count == 0)
+						break;
+					ij = imagesToSave[0];
 					imagesToSave.RemoveAt(0);
 				}
+
+				if(ij != null)
+					File.WriteAllBytes(ij.filename, ij.bytes);
 			}
 		}
 	}
@@ -359,7 +372,9 @@ public class Logger : MonoBehaviour {
 
 		if(thread != null)
 		{
-			thread.Abort();
+			// 置退出标志并唤醒,替代 thread.Abort():线程在当前作业后自然退出
+			saverRunning = false;
+			saverWake.Set();
 			thread = null;
 		}
 

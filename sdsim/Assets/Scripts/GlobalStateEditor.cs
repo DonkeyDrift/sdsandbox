@@ -267,7 +267,8 @@ public class GlobalStateEditor : MonoBehaviour
         YOffset += Ysteps;
 
         // Check if the version used is the latest version if not, notify the user !
-        if (versionCheck.latest != GlobalState.version)
+        // 语义版本比较(仅当远程严格更新时才显示横幅;versionCheck 未就绪/请求失败不弹)
+        if (versionCheck != null && VersionCheck.IsNewer(versionCheck.latest, GlobalState.version))
         {
             YOffset += Ysteps;
             bool getLatest = GUI.Button(new Rect(0, YOffset, width, Ysteps * 2), "A new version is available, \n click here to get latest version !");
