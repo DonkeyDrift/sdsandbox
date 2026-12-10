@@ -46,7 +46,10 @@ public class ConeChallenge : MonoBehaviour, IWaitCarPath
 
     public void RandomCone(int index)
     {
-        if (pathManager.carPath.centerNodes != null && pathManager.carPath.centerNodes.Count > 0)
+        // 节点数必须 > 2*nodesAfterStart 才能让 Random.Range(min,max) 成立
+        // (min>max 时 int 版返回 min、索引可能越界),2026-12-10 防护。
+        if (pathManager.carPath.centerNodes != null
+            && pathManager.carPath.centerNodes.Count > 2 * nodesAfterStart)
         {
 
             int random_index = Random.Range(nodesAfterStart, pathManager.carPath.centerNodes.Count - nodesAfterStart);

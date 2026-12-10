@@ -16,6 +16,8 @@ public class OverHeadCamera : MonoBehaviour
     {
         if (pathManager == null) { return; }
         if (pathManager.carPath == null) { return; }
+        // 空路径时 xmin/xmax 恒为 ±MaxValue,相机会被放到垃圾坐标(2026-12-10 防护)。
+        if (pathManager.carPath.centerNodes == null || pathManager.carPath.centerNodes.Count == 0) { return; }
 
         cam = GetComponent<Camera>();
         if (cam == null) { return; }
