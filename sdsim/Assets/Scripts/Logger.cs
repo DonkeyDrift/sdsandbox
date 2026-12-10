@@ -137,7 +137,13 @@ public class Logger : MonoBehaviour {
 				outputFilename = "driving_log.csv";
 			}
 
-			string filename = GetLogPath() + outputFilename;
+			// 日志目录在构建产物中不存在,必须先创建:否则 StreamWriter 抛
+			// DirectoryNotFoundException、Awake 中途崩溃,录制静默失效
+			// (2026-12-10 实机复现,#686)。
+			string logPath = GetLogPath();
+			System.IO.Directory.CreateDirectory(logPath);
+
+			string filename = logPath + outputFilename;
 
 			writer = new StreamWriter(filename);
 
@@ -155,7 +161,7 @@ public class Logger : MonoBehaviour {
                 string[] types = {"image_array", "float", "float", "str", "int", "int"};
                 mjson.Init(inputs, types);
                 string json = JsonUtility.ToJson(mjson);
-				var f = File.CreateText(GetLogPath() + "meta.json");
+				var f = File.CreateText(logPath + "meta.json");
 				f.Write(json);
 				f.Close();
             }

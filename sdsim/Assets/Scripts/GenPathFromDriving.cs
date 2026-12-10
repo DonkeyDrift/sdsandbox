@@ -18,8 +18,12 @@ public class GenPathFromDriving : MonoBehaviour {
 
 		if(car != null)
 		{
-            string filename = Application.dataPath + "/Resources/" + outputFilename;
-            
+            // Resources 目录在构建产物中同样不保证存在(与 Logger 同款崩溃,#686)
+            string resDir = Application.dataPath + "/Resources";
+            System.IO.Directory.CreateDirectory(resDir);
+
+            string filename = resDir + "/" + outputFilename;
+
 			writer = new StreamWriter(filename);
 
 			Debug.Log("Opening file for path at: " + filename);
