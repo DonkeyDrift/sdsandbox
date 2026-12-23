@@ -1,6 +1,7 @@
 ﻿using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
+using UnityEngine.UI;
 using UnityStandardAssets.Vehicles.Car;
 
 public class MenuHandler : MonoBehaviour {
@@ -15,6 +16,40 @@ public class MenuHandler : MonoBehaviour {
     public GameObject PIDControls;
     public TrainingManager trainingManager;
 
+    private Text modeText;
+    private Text recordingText;
+
+    public void BindStatus(Text mode, Text recording)
+    {
+        modeText = mode;
+        recordingText = recording;
+        RefreshStatus();
+    }
+
+    public void RefreshStatus()
+    {
+        if (modeText != null)
+        {
+            string mode = "Ready";
+            if (NetworkSteering != null && NetworkSteering.activeSelf)
+                mode = "Neural Network";
+            else if (carJSControl != null && carJSControl.activeSelf)
+                mode = "Manual";
+            else if (PIDContoller != null && PIDContoller.activeSelf)
+                mode = "PID";
+            modeText.text = mode;
+        }
+
+        if (recordingText != null)
+        {
+            bool recording = Logger != null && Logger.activeSelf;
+            recordingText.text = recording ? "REC" : "";
+            recordingText.color = recording
+                ? DonkeyUITheme.Instance.warning
+                : DonkeyUITheme.Instance.mutedText;
+        }
+    }
+
     public void Awake()
     {
         //auto link
@@ -27,6 +62,7 @@ public class MenuHandler : MonoBehaviour {
         menuPanel.SetActive(true);
         stopPanel.SetActive(false);
         exitPanel.SetActive(true);
+        RefreshStatus();
     }
     static public GameObject getChildGameObject(GameObject fromGameObject, string withName)
     {
@@ -55,6 +91,7 @@ public class MenuHandler : MonoBehaviour {
 		menuPanel.SetActive(false);
         stopPanel.SetActive(true);
         exitPanel.SetActive(false);
+        RefreshStatus();
     }
 
 	public void OnManualGenerateTrainingData()
@@ -74,6 +111,7 @@ public class MenuHandler : MonoBehaviour {
 		menuPanel.SetActive(false);
         stopPanel.SetActive(true);
         exitPanel.SetActive(false);
+        RefreshStatus();
     }
 
 	public void OnUseNNNetworkSteering()
@@ -90,6 +128,7 @@ public class MenuHandler : MonoBehaviour {
 		menuPanel.SetActive(false);
         stopPanel.SetActive(true);
         exitPanel.SetActive(false);
+        RefreshStatus();
 
         CarSpawner spawner = GameObject.FindObjectOfType<CarSpawner>();
 
@@ -111,6 +150,7 @@ public class MenuHandler : MonoBehaviour {
 		menuPanel.SetActive(false);
         stopPanel.SetActive(true);
         exitPanel.SetActive(false);
+        RefreshStatus();
     }
 
 	public void OnManualDrive()
@@ -127,6 +167,7 @@ public class MenuHandler : MonoBehaviour {
 		menuPanel.SetActive(false);
         stopPanel.SetActive(true);
         exitPanel.SetActive(false);
+        RefreshStatus();
     }
 
     public void OnNextTrack()
@@ -161,6 +202,7 @@ public class MenuHandler : MonoBehaviour {
         menuPanel.SetActive(true);
         stopPanel.SetActive(false);
         exitPanel.SetActive(true);
+        RefreshStatus();
 
         CarSpawner spawner = GameObject.FindObjectOfType<CarSpawner>();
 

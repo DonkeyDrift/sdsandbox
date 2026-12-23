@@ -17,7 +17,7 @@ public class HUDFPS : MonoBehaviour
 	// correct overall FPS even if the interval renders something like
 	// 5.5 frames.
 	
-	public float updateInterval = 3.0F;
+	public float updateInterval = 0.1F;
 	
 	private float accum   = 0; // time accumulated over the interval
 	private int   frames  = 0; // frames drawn over the interval

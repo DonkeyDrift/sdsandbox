@@ -32,6 +32,7 @@ public class SceneLoader : MonoBehaviour
         FileBrowser.ShowLoadDialog((path) => { OnSetLogDir(path); },
                                         () => { Debug.Log("Canceled"); },
                                         true, null, "Select Log Folder", "Select");
+        DonkeyUIFileBrowser.Apply(FindObjectOfType<FileBrowser>());
     }
 
     public void OnSetLogDir(string path)
