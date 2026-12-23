@@ -1,3 +1,4 @@
+using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.UI;
@@ -31,7 +32,7 @@ namespace tk
             client.dispatcher.Register("connected", new tk.Delegates.OnMsgRecv(OnConnected));
         }
 
-        public void Start()
+        public IEnumerator Start()
         {
             if (GlobalState.sceneNames == null)
             {
@@ -49,6 +50,8 @@ namespace tk
                 GlobalState.sceneNames = scene_names.ToArray();
 
             }
+
+            yield return null;
 
             foreach (string scene_name in GlobalState.sceneNames)
             {
@@ -142,32 +145,26 @@ namespace tk
         {
             string[] split_scene_name = scene_path.Split('/');
             split_scene_name = split_scene_name[split_scene_name.Length - 1].Split('.');
-            string scene_name = split_scene_name[0]; // get the scene name (last part of the path and remove the .unity extension)
+            string scene_name = split_scene_name[0];
 
-            // create a new button and add it to the grid layout
             GameObject go = Instantiate(ButtonPrefab);
+            go.transform.SetParent(ButtonGridLayout.transform, false);
 
-            go.name = scene_name;
-            go.transform.SetParent(ButtonGridLayout.transform);
-            go.transform.localScale = Vector3.one;
-
-            // add a function to be called when the button is clicked
-            Button button = go.GetComponent<Button>();
-            button.onClick.AddListener(delegate { LoadScene(scene_path); });
-
-            // modify the text to match the scene_name
-            GameObject text_go = go.transform.GetChild(0).gameObject;
-            Text text = text_go.GetComponent<Text>();
-            text.text = scene_name;
-
-            // try to load the preview image located in the Resources folder
             Texture2D texture = Resources.Load<Texture2D>("UI/" + scene_name);
-            if (texture != null)
-            {
-                GameObject image_go = go.transform.GetChild(1).gameObject;
-                RawImage raw_image = image_go.GetComponent<RawImage>();
-                raw_image.texture = texture;
+            SceneCardView card = go.GetComponent<SceneCardView>();
+            if (card == null)
+                card = go.AddComponent<SceneCardView>();
 
+            MainMenuUI menu = FindObjectOfType<MainMenuUI>();
+            if (menu != null)
+            {
+                card.Bind(scene_path, scene_name, texture, menu.SelectScene);
+                menu.RegisterScene(card);
+            }
+            else
+            {
+                card.Bind(scene_path, scene_name, texture,
+                    selected => LoadScene(selected.ScenePath));
             }
         }
     }

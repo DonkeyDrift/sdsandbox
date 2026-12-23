@@ -1,0 +1,27 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: a1111111111111111111111111111111, type: 3}
+  m_Name: DonkeyUITheme
+  m_EditorClassIdentifier:
+  window: {r: 0.101960786, g: 0.109803922, b: 0.121568628, a: 1}
+  panel: {r: 0.149019614, g: 0.160784319, b: 0.180392161, a: 1}
+  input: {r: 0.149019614, g: 0.168627456, b: 0.188235298, a: 1}
+  button: {r: 0.301960796, g: 0.301960796, b: 0.301960796, a: 1}
+  accent: {r: 0.2, g: 0.6, b: 0.8, a: 1}
+  text: {r: 0.8, g: 0.9, b: 0.9, a: 1}
+  mutedText: {r: 0.545098066, g: 0.603921592, b: 0.603921592, a: 1}
+  statusText: {r: 0.6, g: 0.6, b: 0.4, a: 1}
+  success: {r: 0.360784322, g: 0.721568644, b: 0.360784322, a: 1}
+  warning: {r: 0.941176474, g: 0.678431392, b: 0.305882365, a: 1}
+  danger: {r: 0.850980401, g: 0.309803933, b: 0.309803933, a: 1}
+  disabled: {r: 0.203921571, g: 0.215686277, b: 0.235294119, a: 1}
+  font: {fileID: 12800000, guid: b4444444444444444444444444444444, type: 3}
