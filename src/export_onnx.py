@@ -13,8 +13,8 @@ GymDonkeyCar/gym_donkeycar/envs/donkey_sim.py 的 observe()):
   [7] 0.0(保留)
 真车侧必须按同样公式归一化后再喂 ONNX。
 
-输出 2 维:[steering, throttle]——steering ∈ [-1,1](左正),
-throttle ∈ [0,1]。ONNX 内部已含 SB3 的 clip(GaussianPolicy 确定性动作 =
+输出 2 或 3 维:[steering, throttle(, brake)]——steering ∈ [-1,1](左正),
+throttle ∈ [0,1],brake ∈ [0,1]。ONNX 内部已含 SB3 的 clip(GaussianPolicy 确定性动作 =
 网络 mean 后 clip 到 action_space),直接输出物理量,无需再线性变换。
 
 用法:python3 src/export_onnx.py --model <冠军.zip> --out outputs/rl_export/champion.onnx
@@ -61,23 +61,24 @@ class ExportPolicy(torch.nn.Module):
         return action, value
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--model", required=True)
-    ap.add_argument("--out", required=True)
-    args = ap.parse_args()
-
-    model = PPO.load(args.model, device="cpu")
+def export_model(model_path, out_path):
+    model = PPO.load(model_path, device="cpu")
     obs_shape = model.observation_space.shape
-    assert isinstance(obs_shape, tuple) and obs_shape in ((8,), (12,)), \
-        "导出只支持状态量 8/12 维观测模型(MlpPolicy),vision CNN 请走 torch.jit"
+    assert isinstance(obs_shape, tuple) and obs_shape in ((8,), (9,), (12,), (13,)), \
+        "导出只支持状态量 8/9/12/13 维观测模型(MlpPolicy),vision CNN 请走 torch.jit"
     obs_dim = obs_shape[0]
+    act_shape = model.action_space.shape
+    assert isinstance(act_shape, tuple) and act_shape in ((2,), (3,)), \
+        "导出只支持 2/3 维连续动作"
+    act_dim = act_shape[0]
 
     wrapped = ExportPolicy(model.policy).eval()
     obs = torch.zeros(1, obs_dim)
-    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    out_dir = os.path.dirname(out_path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
     torch.onnx.export(
-        wrapped, obs, args.out,
+        wrapped, obs, out_path,
         input_names=["obs"], output_names=["action", "value"],
         dynamic_axes={"obs": {0: "batch"}},
         opset_version=17,
@@ -87,7 +88,7 @@ def main():
     from onnx.reference import ReferenceEvaluator
     rng = np.random.default_rng(0)
     cases = rng.normal(0, 0.5, (16, obs_dim)).astype(np.float32)
-    sess = ReferenceEvaluator(args.out)
+    sess = ReferenceEvaluator(out_path)
     ok = True
     for c in cases:
         onnx_out = sess.run(None, {"obs": c[None, :]})[0][0]
@@ -97,21 +98,41 @@ def main():
             print("[export] MISMATCH onnx=%s sb3=%s" % (onnx_out, sb3_out))
     assert ok, "ONNX 输出与 SB3 predict 不一致"
 
-    spec = {
-        "source_model": os.path.abspath(args.model),
-        "obs_vector": OBS_SPEC + ([
+    obs_vector = list(OBS_SPEC)
+    if obs_dim in (9, 13):
+        obs_vector.append(("speed_target/10.0", "目标速度(米/秒)除以 10"))
+    if obs_dim in (12, 13):
+        obs_vector += [
             ("a_{k-1}.steer", "最近一步策略输出转向"),
             ("a_{k-1}.throttle", "最近一步策略输出油门"),
             ("a_{k-2}.steer", "次近一步策略输出转向"),
             ("a_{k-2}.throttle", "次近一步策略输出油门"),
-        ] if obs_dim == 12 else []),
-        "action": ["steering [-1,1] 左正", "throttle [0,1]"],
+        ]
+    action_spec = ["steering [-1,1] 左正", "throttle [0,1]"]
+    if act_dim == 3:
+        action_spec.append("brake [0,1]")
+    spec = {
+        "source_model": os.path.abspath(model_path),
+        "obs_dim": obs_dim,
+        "action_dim": act_dim,
+        "obs_vector": obs_vector,
+        "action": action_spec,
         "num_check_cases": len(cases), "max_abs_diff_check": "1e-5",
     }
-    spec_path = os.path.splitext(args.out)[0] + ".spec.json"
+    spec_path = os.path.splitext(out_path)[0] + ".spec.json"
     with open(spec_path, "w") as f:
         json.dump(spec, f, ensure_ascii=False, indent=2)
-    print("[export] done: %s (+ %s),16 组随机观测与 SB3 确定性输出一致" % (args.out, spec_path))
+    print("[export] done: %s (+ %s),obs=%d action=%d,16 组随机观测与 SB3 确定性输出一致"
+          % (out_path, spec_path, obs_dim, act_dim))
+    return spec
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--out", required=True)
+    args = ap.parse_args()
+    export_model(args.model, args.out)
 
 
 if __name__ == "__main__":

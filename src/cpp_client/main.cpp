@@ -2,7 +2,7 @@
 //   dkcpp gate1  --port 9301 --ctl-step 20           骨架探针
 //   dkcpp gate2  --jsonl outputs/cpp_replay.jsonl --onnx m.onnx   一致性回放
 //   dkcpp gate3  --port 9301 --ctl-step 10 --seconds 60 --onnx m.onnx [--policy sine]
-//   dkcpp gate4  --port 9301 --onnx m.onnx --ctl-step 20 --episodes 10 --seed-base 8100
+//   dkcpp gate4  --port 9301 --onnx m.onnx --ctl-step 20 --episodes 10 --seed-base 8100 [--speed-target 1.5]
 //   dkcpp gate5  --port 9301 --onnx m.onnx --ctl-step 10 --seconds 600
 #include <algorithm>
 #include <array>
@@ -145,7 +145,9 @@ struct Args {
     int episodes = 10;
     long seed_base = 8100;
     int max_steps = 2500;
-    bool obs_inflight = false;  // INFLIGHT 实验:观测含在飞指令(8→12 维)
+    bool obs_inflight = false;  // INFLIGHT 实验:观测含在飞指令
+    bool has_speed_target = false;
+    double speed_target = 1.5;
 };
 
 static Args parse_args(int argc, char** argv) {
@@ -163,9 +165,24 @@ static Args parse_args(int argc, char** argv) {
         else if (k == "--seed-base") a.seed_base = std::stol(next());
         else if (k == "--max-steps") a.max_steps = std::stoi(next());
         else if (k == "--obs-inflight") a.obs_inflight = true;
+        else if (k == "--speed-target") { a.speed_target = std::stod(next()); a.has_speed_target = true; }
         else throw std::runtime_error("unknown arg: " + k);
     }
+    if (a.has_speed_target && a.speed_target <= 0.0)
+        throw std::runtime_error("--speed-target must be > 0");
     return a;
+}
+
+static void setup_obs(dk::ObsState& st, const Args& a, int64_t model_obs_dim = 0) {
+    if (model_obs_dim != 0) {
+        st.obs_inflight = (model_obs_dim == 12 || model_obs_dim == 13);
+        st.has_speed_target = (model_obs_dim == 9 || model_obs_dim == 13);
+    } else {
+        st.obs_inflight = a.obs_inflight;
+        st.has_speed_target = a.has_speed_target;
+    }
+    st.speed_target = a.speed_target;
+    st.clear_episode();
 }
 
 // ---------------- gate1:骨架探针 ----------------
@@ -235,22 +252,27 @@ static int gate2(const Args& a) {
     if (!in) throw std::runtime_error("cannot open " + a.jsonl);
 
     dk::ObsState st;
-    st.obs_inflight = a.obs_inflight;
-    st.clear_episode();
+    setup_obs(st, a, policy.obs_dim());
+    const int expect_dim = static_cast<int>(policy.obs_dim());
+    std::cout << "[gate2] obs_dim=" << expect_dim << " action_dim=" << policy.act_dim()
+              << " speed_target=" << st.speed_target << "\n";
     std::string line;
     long n = 0, obs_fail = 0, act_fail = 0;
     double max_obs_diff = 0, max_act_diff = 0;
     int cur_ep = -1;
     long last_frame_id = -1;
-    const int expect_dim = a.obs_inflight ? 12 : 8;
     while (std::getline(in, line)) {
         if (line.empty()) continue;
         json rec = json::parse(line, nullptr, false);
         if (rec.is_discarded() || !rec.contains("telemetry")) continue;
         if (rec.contains("ep") && rec["ep"].get<int>() != cur_ep) {
             cur_ep = rec["ep"].get<int>();
-            st.clear_episode();  // 也清零在飞历史
+            st.clear_episode();  // 也清零在飞历史;目标速度在下一行按需覆盖
             last_frame_id = -1;
+        }
+        if (st.has_speed_target && rec.contains("speed_target") &&
+            !rec["speed_target"].is_null()) {
+            st.speed_target = rec["speed_target"].get<double>();
         }
         // 录制侧已知工件:异步模式 ep 尾部偶发同 (ep,frame_id) 重复行,其 telemetry
         // 相对该行 obs 是陈旧键(观测态已前进)——C++ 无法重建该态,跳过 obs 对比,
@@ -289,7 +311,16 @@ static int gate2(const Args& a) {
 
         auto act = policy.infer(obs);
         auto exp_act = rec["action"].get<std::vector<double>>();
-        double ad = std::max(std::fabs(act[0] - exp_act[0]), std::fabs(act[1] - exp_act[1]));
+        if (static_cast<int>(exp_act.size()) != policy.act_dim() ||
+            static_cast<int>(act.size()) != policy.act_dim()) {
+            std::cout << "[gate2] action dim mismatch at frame " << n
+                      << ": cpp=" << act.size() << " rec=" << exp_act.size()
+                      << " model=" << policy.act_dim() << "\n";
+            return 1;
+        }
+        double ad = 0.0;
+        for (size_t i = 0; i < act.size(); ++i)
+            ad = std::max(ad, std::fabs(static_cast<double>(act[i]) - exp_act[i]));
         max_act_diff = std::max(max_act_diff, ad);
         if (ad > 1e-4) act_fail++;
         // 在飞历史记【录制侧动作】(非本侧推断):两侧共享同一历史,obs 段测纯构造
@@ -319,7 +350,7 @@ static int gate3(const Args& a) {
     drain(c, 1.2);
 
     dk::ObsState st;
-    st.obs_inflight = a.obs_inflight;
+    setup_obs(st, a, policy.obs_dim());
     std::vector<double> proc, infer, cycle;
     double arrive = now_ms(), tstart = arrive;
     long frames = 0;
@@ -360,31 +391,48 @@ static int gate3(const Args& a) {
 }
 
 // ---------------- gate4:驾驶验收 ----------------
-static int run_episode(dk::SimClient& c, dk::Policy& policy, dk::ObsState& st, long seed,
-                       double lateral, int max_steps, std::string& reason, double& total,
-                       int& steps, double& mean_speed) {
+struct EpResult {
+    double reward = 0.0;
+    int steps = 0;
+    double speed_sum = 0.0;
+    double mean_speed = 0.0;
+    double brake_sum = 0.0;
+    double max_brake = 0.0;
+    double low_n = 0;
+    int lap = 0;
+    std::string reason;
+    bool parked = false;
+    bool crash = false;
+    bool success = false;
+};
+
+static EpResult run_episode(dk::SimClient& c, dk::Policy& policy, dk::ObsState& st, long seed,
+                            double lateral, int max_steps) {
     send_reset(c, seed, lateral);
     drain(c, 1.0);
     st.clear_episode();
     json first = c.next_telemetry();
     st.on_telemetry(first);
     auto obs = st.obs_vector();
-    total = 0.0;
-    steps = 0;
-    double spd = 0.0;
-    reason = "max_steps";
-    while (steps < max_steps) {
+    EpResult out;
+    out.reason = "max_steps";
+    while (out.steps < max_steps) {
         auto act = policy.infer(obs);
-        st.record_action(act[0], act[1]);  // 在飞历史先入,下帧 obs 才含本动作
-        send_control(c, act[0], act[1], 0.0);
+        st.record_action(act[0], act[1]);  // 在飞历史只记 steer/throttle
+        const double brake = act.size() >= 3 ? static_cast<double>(act[2]) : 0.0;
+        send_control(c, act[0], act[1], brake);
         json t = c.next_telemetry();
         st.on_telemetry(t);
         bool done = st.over;
         double r = st.calc_reward(done);
         obs = st.obs_vector();
-        total += r;
-        steps++;
-        spd += st.speed;
+        out.reward += r;
+        out.steps++;
+        out.speed_sum += st.speed;
+        out.brake_sum += brake;
+        out.max_brake = std::max(out.max_brake, brake);
+        if (std::fabs(st.speed) < 0.2) out.low_n += 1.0;
+        out.lap = std::max(out.lap, st.lap);
         if (done) {
             std::ostringstream os;
             os.setf(std::ios::fixed);
@@ -392,12 +440,15 @@ static int run_episode(dk::SimClient& c, dk::Policy& policy, dk::ObsState& st, l
             os << "terminated(cte=" << st.cte << " hit=" << st.hit << " flipped=" << st.flipped
                << " stuck=" << st.stuck_time << " lap=" << st.lap << " pos=(" << st.x << ","
                << st.y << "," << st.z << "))";
-            reason = os.str();
+            out.reason = os.str();
             break;
         }
     }
-    mean_speed = spd / std::max(steps, 1);
-    return steps;
+    out.mean_speed = out.speed_sum / std::max(out.steps, 1);
+    out.parked = out.mean_speed < 1.0;
+    out.crash = out.reason.rfind("terminated", 0) == 0;
+    out.success = !out.parked && !out.crash && out.steps >= max_steps;
+    return out;
 }
 
 static int gate4(const Args& a) {
@@ -411,42 +462,89 @@ static int gate4(const Args& a) {
 
     std::cout << "[gate4] model=" << a.onnx << " ctl_step_ms=" << a.ctl_step
               << " episodes=" << a.episodes << " seed_base=" << a.seed_base
-              << " max_steps=" << a.max_steps
-              << " obs_inflight=" << (a.obs_inflight ? 12 : 8) << "\n";
+              << " max_steps=" << a.max_steps << " obs_dim=" << policy.obs_dim()
+              << " action_dim=" << policy.act_dim() << " speed_target=" << a.speed_target
+              << "\n";
     dk::ObsState st;
-    st.obs_inflight = a.obs_inflight;
-    struct Ep { double reward, steps, speed; std::string reason; bool parked, crash; };
-    std::vector<Ep> eps;
-    for (int e = 0; e < a.episodes; ++e) {
-        long seed = a.seed_base + e;
-        std::string reason;
-        double total = 0, ms = 0;
-        int steps = 0;
-        run_episode(c, policy, st, seed, lats[e], a.max_steps, reason, total, steps, ms);
-        bool crash = reason.rfind("terminated", 0) == 0;
-        bool parked = ms < 1.0;
-        eps.push_back({total, static_cast<double>(steps), ms, reason, parked, crash});
-        std::cout << "[gate4] ep" << e << " seed=" << seed << " reward=" << total
-                  << " steps=" << steps << " mean_speed=" << ms
-                  << (parked ? " PARKED" : "") << " -> " << reason << "\n";
+    setup_obs(st, a, policy.obs_dim());
+    std::vector<EpResult> eps;
+    json per_ep = json::array();
+    long seed = a.seed_base;
+    for (int e = 0; e < a.episodes; ++e, ++seed) {
+        EpResult r = run_episode(c, policy, st, seed, lats[e], a.max_steps);
+        per_ep.push_back({
+            {"ep", e}, {"seed", seed}, {"reward", r.reward}, {"steps", r.steps},
+            {"speed_sum", r.speed_sum}, {"mean_speed", r.mean_speed},
+            {"brake_sum", r.brake_sum}, {"mean_brake", r.brake_sum / std::max(r.steps, 1)},
+            {"max_brake", r.max_brake},
+            {"lowspeed_frac", r.low_n / std::max(r.steps, 1)},
+            {"lap", r.lap}, {"parked", r.parked}, {"crash", r.crash},
+            {"success", r.success}, {"reason", r.reason}
+        });
+        eps.push_back(r);
+        std::cout << "[gate4] ep" << e << " seed=" << seed << " reward=" << r.reward
+                  << " steps=" << r.steps << " mean_speed=" << r.mean_speed
+                  << " max_brake=" << r.max_brake << " lap=" << r.lap
+                  << (r.parked ? " PARKED" : "") << " -> " << r.reason << "\n";
     }
-    std::vector<const Ep*> valid;
-    for (auto& e : eps)
-        if (!e.parked) valid.push_back(&e);
-    double avg_r = 0, avg_s = 0, avg_v = 0;
-    int crashes = 0, laps = 0;
-    for (auto* e : valid) {
-        avg_r += e->reward;
-        avg_s += e->steps;
-        avg_v += e->speed;
-        crashes += e->crash ? 1 : 0;
+    const size_t n = eps.size();
+    size_t valid_n = 0, crash_n = 0, parked_n = 0, success_n = 0, crash_valid = 0;
+    long laps_all = 0, laps_valid = 0;
+    double sum_ms_all = 0, sum_ms_valid = 0, sum_r_valid = 0, sum_steps_valid = 0;
+    for (const auto& e : eps) {
+        sum_ms_all += e.mean_speed;
+        laps_all += e.lap;
+        if (e.parked) parked_n++;
+        else {
+            valid_n++;
+            sum_ms_valid += e.mean_speed;
+            sum_r_valid += e.reward;
+            sum_steps_valid += e.steps;
+            laps_valid += e.lap;
+            if (e.crash) crash_valid++;
+        }
+        if (e.crash) crash_n++;
+        if (e.success) success_n++;
     }
-    avg_r /= std::max<size_t>(valid.size(), 1);
-    avg_s /= std::max<size_t>(valid.size(), 1);
-    avg_v /= std::max<size_t>(valid.size(), 1);
-    std::cout << "[gate4] valid " << valid.size() << "/" << eps.size()
-              << " avg_reward=" << avg_r << " avg_steps=" << avg_s << " mean_speed=" << avg_v
-              << " crashes=" << crashes << " laps=" << laps << "\n";
+    const double dn = static_cast<double>(std::max<size_t>(n, 1));
+    const double dv = static_cast<double>(std::max<size_t>(valid_n, 1));
+    const double success_all = success_n / dn;
+    const double crash_all = crash_n / dn;
+    const double parked_all = parked_n / dn;
+    const double mean_speed_all = sum_ms_all / dn;
+    const double mean_speed_valid = sum_ms_valid / dv;
+    const bool target_15_gate = st.has_speed_target && st.speed_target == 1.5;
+    json gate_pass = nullptr;
+    if (target_15_gate) {
+        gate_pass = (success_all >= 0.80 && crash_all <= 0.20 &&
+                     mean_speed_all >= 1.35 && mean_speed_all <= 1.65);
+    }
+
+    std::cout << "[gate4] valid " << valid_n << "/" << n
+              << " avg_reward=" << sum_r_valid / dv
+              << " avg_steps=" << sum_steps_valid / dv
+              << " mean_speed_valid=" << mean_speed_valid
+              << " mean_speed_all=" << mean_speed_all
+              << " success_all=" << success_all << " crash_all=" << crash_all
+              << " parked_all=" << parked_all << " laps=" << laps_all << "\n";
+    json summary = {
+        {"n", n}, {"valid_episodes", valid_n},
+        {"success_all", success_all}, {"crash_all", crash_all}, {"parked_all", parked_all},
+        {"success_rate", success_all}, {"crash_rate_all", crash_all}, {"parked_rate", parked_all},
+        {"success_n", success_n}, {"crash_n", crash_n}, {"parked_n", parked_n},
+        {"crash_valid", crash_valid}, {"crash_rate_valid", crash_valid / dv},
+        {"mean_speed_all", mean_speed_all}, {"mean_speed_valid", mean_speed_valid},
+        {"avg_reward_valid", sum_r_valid / dv}, {"avg_steps_valid", sum_steps_valid / dv},
+        {"laps", laps_all}, {"laps_valid", laps_valid},
+        {"model", a.onnx}, {"has_speed_target", st.has_speed_target},
+        {"speed_metric", "speed_magnitude"},
+        {"speed_target", st.has_speed_target ? json(st.speed_target) : json(nullptr)},
+        {"obs_dim", policy.obs_dim()}, {"action_dim", policy.act_dim()},
+        {"ctl_step_ms", a.ctl_step},
+        {"seed_base", a.seed_base}, {"max_steps", a.max_steps},
+        {"park_epsilon", 1.0}, {"gate_pass", gate_pass}, {"per_episode", per_ep},
+    };
+    std::cout << "GATE4_JSON " << summary.dump() << "\n";
     return 0;
 }
 
@@ -460,21 +558,17 @@ static int gate5(const Args& a) {
     std::cout << "[gate5] soak ctl_step_ms=" << a.ctl_step << " seconds=" << a.seconds
               << " rss0=" << rss_mb() << "MB\n";
     dk::ObsState st;
-    st.obs_inflight = a.obs_inflight;
+    setup_obs(st, a, policy.obs_dim());
     long ep = 0, resets = 0;
     double t0 = now_ms(), last_report = t0;
     long frames = 0;
     try {
         while ((now_ms() - t0) / 1000.0 < a.seconds) {
-            std::string reason;
-            double total = 0, ms = 0;
-            int steps = 0;
             long seed = a.seed_base + (ep % 64);
-            run_episode(c, policy, st, seed, lats[ep % 64], a.max_steps, reason, total,
-                        steps, ms);
+            EpResult r = run_episode(c, policy, st, seed, lats[ep % 64], a.max_steps);
             ep++;
             resets++;
-            frames += steps;
+            frames += r.steps;
             if (now_ms() - last_report >= 30000) {
                 std::cout << "[gate5] t=" << (now_ms() - t0) / 1000.0 << "s frames=" << frames
                           << " resets=" << resets << " rss=" << rss_mb() << "MB\n";

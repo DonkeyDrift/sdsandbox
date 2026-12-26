@@ -1697,3 +1697,217 @@ mycar 环路(donkeycar 部署栈) **无 cte 终止**——车可越界再回,不
   分离,单杠杆增益入档。commit beede85。
 - **[DURAB] 蒸发/运气**: 视觉轨最佳回退 vision3 681.5;ctrl +13.5% 判为
   单点评点运气。两流均为预注册合法终点,项目主线按任务书收束。
+
+
+## [SPEEDCMD] 阶段1「速度条件+刹车」双臂实现与探针(2026-12-27)
+
+### 预注册设计(固定不改)
+- 两臂均从头 PPO、同步等价、`action-delay=1 + action-jitter=3 + obs_inflight`、相同 seed=1 与超参;
+  对照二维动作 `[steer, throttle]`(`enable_brake=False`),主臂三维 `[steer, throttle, brake]`
+  (`enable_brake=True`),唯一实验因子为 `enable_brake`。
+- 训练 `speed_targets` 候选固定 `[1.0, 1.5, 1.8]`,每 reset 均匀抽一个;终验固定目标 1.5,
+  1.8 只作拉伸。终验命令目标域用 `--speed-target 1.5`。
+- 观测布局严格 `[base8, target/10, inflight4]`(target 在 base8 之后、inflight 之前):
+  目标开启且无 inflight 为 9 维,目标+inflight 为 13 维;默认无目标无 inflight 仍 8 维、
+  旧无目标 inflight 仍 12 维。inflight 永远只含 steer/throttle,两臂在目标+inflight 下同为 13 维。
+- 奖励:仅非终止步替换为 `weight * center * track`,其中
+  `center=max(0, 1-abs(cte)/max_cte)`、`track=max(0, 1-abs(forward_vel-speed_target)/speed_target)`、
+  `weight` 默认 1;停车/严重超速 track=0,命中目标且居中=weight。终止/截断步原样保留 fork 奖励
+  (默认 -1,不额外加 crash 罚);不与 `no_progress_timeout`、`speed_bonus` 叠加;不传新 flag 不包装。
+- 200k 门(本轮未执行,仅登记口径):主臂 ep_len ≥ 对照 90% 且无快死签名,同时记录
+  `mean_speed/lowspeed_frac` 防抱刹停车(`TargetTrackCallback` 的 lowspeed 定义是
+  `abs(forward_vel) < 0.2 m/s`,每 50k 环境步窗口统计)。
+- 终验门(本轮未执行,仅登记口径):C++ 20ms、`--speed-target 1.5`,
+  `8100×50 + 8200×25`,全 episode `success_all >= 0.80`、`crash_all <= 0.20`、
+  `mean_speed_all ∈ [1.35, 1.65]`。C++ `success` 口径=未 parked(mean_speed≥1.0)、未 terminated、
+  且跑满 max_steps;`*_all` 汇总字段为全 episode 比例(0~1),另附 `*_n` 计数与 `crash_rate_all` 别名。
+
+### 实现清单
+- fork `/Users/hwp/Dev/DKC/GymDonkeyCar`(仅工作区改动,未 commit/push):
+  - `gym_donkeycar/envs/donkey_env.py`:`enable_brake` 默认 False;动作空间默认 2D,开启后 3D
+    (`brake ∈ [0,1]`);启动进程前校验 `speed_target`/`speed_targets` 互斥及正值。
+  - `gym_donkeycar/envs/donkey_sim.py`:handler 独立 `_target_rng`;`reset` 在清状态/发 reset_car/
+    首次 observe 前 `_sample_speed_target`(seed 非 None 重置该 RNG,seed=None 继续推进,每 reset
+    恰抽一次,不碰 `env.np_random` 或全局 RandomState,不改 spawn 逻辑);`take_action` 在
+    `enable_brake` 下发 `action[2]`;`observe` 按 `[base8, target/10, inflight]` 组装,`info` 增
+    `speed_target`;默认 reward/`calc_reward` 不变。
+  - 本机 `import gym_donkeycar` 实测指向上述工作区(`/Users/hwp/Dev/DKC/GymDonkeyCar/...`),故探针
+    跑的就是新代码。sdsandbox `requirements.txt` 未改(仍是既有 e585b9c 钉版),等主智能体在 fork
+    commit 后统一更新 pin。
+- sdsandbox:
+  - `src/rl_train.py`:新增 `--enable-brake`、互斥 `--speed-target/--speed-targets`、
+    `--speed-track-reward`、 `--speed-track-weight`(默认 1.0);conf 与 `SpeedTrackRewardWrapper`、
+    `TargetTrackCallback`(50k,输出 step/mean_speed/target/MAE/lowspeed_frac/eps/crash_rate/ep_len/ep_rew);
+    `inflight_pair` 统一截取动作 `[:2]`;`ActionDelayWrapper` 3D 整向量入队延迟/jitter,
+    并修正 `delay=0,jitter=0,obs_inflight=True` 不再意外延迟一步;`validate_speed_args` 拒绝
+    speed_track 无目标、叠 speed_bonus 或 no_progress;默认不包装。
+  - `src/rl_eval.py`:在阶段0未提交版本上增 `--enable-brake/--speed-target/--obs-inflight`;
+    obs_inflight 用 `ActionDelayWrapper(delay=0, jitter=0, obs_inflight=True)` 纯观测增广;
+    JSON 原有字段保持阶段0兼容,`config` 增三字段。阶段0测试原样通过。
+  - `src/export_onnx.py`:支持 obs 8/9/12/13 与 action 2/3,按模型 action_space clip;spec 按布局生成
+    并含 `obs_dim/action_dim`;每个导出均跑 16 组随机 obs 的 ONNX ReferenceEvaluator vs SB3 predict
+    一致性校验。新增可复用 `export_model()`。
+  - `src/cpp_client/policy.hpp`:输入维度校验 8/9/12/13,从 ONNX 输出 shape 自适应 action 2/3 维,
+    返回对应长度 vector。
+  - `src/cpp_client/obs.hpp`:`has_speed_target/speed_target`,按 base8→target/10→inflight4 组装,
+    reset 清在飞历史但保留目标配置,`record_action` 仍只记 steer/throttle。
+  - `src/cpp_client/main.cpp`:新增 `--speed-target`(默认参数值 1.5,显式传入标记启用);
+    gate2 维度按模型自动对齐且比较全部动作维;gate3/5 同步适配;gate4 实际发送第三维 brake
+    (2D 模型发 0),输出 `GATE4_JSON`(`n/success_all/crash_all/parked_all/mean_speed_all/mean_speed_valid`、
+    计数、有效局均值、真实累加的 `laps` 以及逐局 seed/steps/speed_sum/mean_speed/brake_sum/
+    max_brake/lowspeed_frac/lap/reason 等复核字段);2D 模型 max_brake=0 回归验证。
+  - `src/cpp_client/inflight_record.py`:支持 13D/3D 录制与 `--speed-target/--enable-brake`,jsonl
+    每行写 `speed_target`;保留 observe 后、predict 前捕获 `frame_key` 的 TOCTOU 修复;`--unit` 扩展
+    覆盖 3D/13D 和 delay0。`README.md` 同步说明。
+  - 新增 `src/test_speed_target_brake.py`(mock/离线单测)与 `src/probe_speed_target_brake.py`
+    (有窗 sim 物理/观测探针,自起自收并校验端口释放)。
+
+### 已执行验证与证据(全部为烟测,不是 200k 或终验成绩)
+1. 单测/编译:
+   - `python3 -m unittest src/test_speed_target_brake.py src/test_rl_eval.py`:17 项全 OK
+     (含阶段0 7 项原测试;覆盖 3D 整向量延迟/jitter、inflight 仅前两维、delay0 纯增广、目标 RNG
+     重置/续推/每局一次/不碰全局 RNG、互斥、奖励中心/停车/超速/终止边界、默认不包装、8/9/12/13
+     与 2/3 导出及 16 组数值校验、50k 回调格式与窗口统计)。
+   - `python3 src/cpp_client/inflight_record.py --unit`:6 组组合 PASS(含 9+4=13D/3D)。
+   - `cmake -S src/cpp_client -B build_cpp -DCMAKE_BUILD_TYPE=Release && cmake --build build_cpp -j`:
+     真实编译链接成功,`build_cpp/dkcpp` 更新,0 warning。
+   - 日志:`outputs/speedcmd_probe/unittest.log`。
+2. 真实物理/默认回归(有窗口 `--rl` sim,端口 9730,脚本自收):
+   - 默认无 flag:实测 obs `(8,)`、action `(2,)` 正常驾驶步进。
+   - 目标候选+3D:raw obs `(9,)`、`obs[8]=speed_target/10`;包 `ActionDelayWrapper(1,3,obs_inflight=True)`
+     后 obs `(13,)`;60 次 reset 三候选全出现,计数 `{1.0:26, 1.5:16, 1.8:18}`;3D 动作
+     `[0.31,0.62,0.95]` 对应 inflight 段为 `[0.31,0.62,0,0]`。
+   - 刹车真实减速(node 96 同 seed=4242、同样 25 步全油门加速后 25 步对比):初前向速度均为
+     2.66556 m/s;滑行末 1.90897(drop 0.75659),全刹末 0.000923(drop 2.66464),前向速度衰减比
+     3.522 倍。台架期间只把 `max_cte` 放宽到 50 防横坡侧滑提前判终止(已恢复),未改车辆物理参数,
+     故标量 speed 受侧滑分量干扰,减速判据采用 reward 同源的 `forward_vel`。
+   - 证据:`outputs/speedcmd_probe/physics_probe.json`、`outputs/speedcmd_probe_physics.log`。
+3. 从头 PPO 单环境烟训(各 4096 步,seed=1,其余超参相同):
+   - 公共参数:`--sync --speed-targets 1.0 1.5 1.8 --speed-track-reward --action-delay 1
+     --action-jitter 3 --obs-inflight --envs 1 --eval-envs 0 --steps 4096 --train-time-limit 500`。
+   - 对照命令不加 `--enable-brake`:模型实测 obs `(13,)`、action `(2,)`,fps≈195,模型
+     `outputs/speedcmd_probe/ctrl_2d.zip`,日志 `outputs/speedcmd_probe/train_ctrl_2d.log`。
+   - 主臂命令加 `--enable-brake`:模型实测 obs `(13,)`、action `(3,)`,fps≈269,模型
+     `outputs/speedcmd_probe/brake_3d.zip`,日志 `outputs/speedcmd_probe/train_brake_3d.log`。
+   - 两者 PPO 超参核对一致(learning_rate/n_steps/batch_size/gamma/gae_lambda/n_epochs/ent_coef/seed 等);
+     4096 步实际完成 PPO 更新(非假步进)。rl_train 退出后 worker sim 孤儿进程按 `lsof` 端口 9730
+     单独清理(未用 pkill),下一实例运行前端口确认空闲。
+4. ONNX / rl_eval / C++ gate2 与 gate4 联机烟测(外部 sim 全部为无 `-batchmode`/`-nographics` 的有窗实例,
+   9730/9731 串行):
+   - 导出:`brake_3d.onnx`(13/3)和 `ctrl_2d.onnx`(13/2)各自 16 组随机校验通过;spec 对应正确,
+     日志 `outputs/speedcmd_probe/export_*.log`。
+   - `rl_eval.py` Python 短评测(连已有窗口 sim,--sync,--speed-target 1.5,--obs-inflight):
+     3D 加 `--enable-brake` 2 局×上限100步 exit 0,`RL_EVAL_JSON` config 三个新字段正确
+     (`rl_eval_brake_3d.log`);2D 不加 brake 2 局 exit 0(`rl_eval_ctrl_2d.log`)。烟训策略本身仍弱,
+     这两次是接口验证、存在 parked,不作策略效果结论。
+   - gate2 13D/3D 回放(录制在窗口 sim 9731):
+     ① 原烟训模型:`inflight_record` 录 571 帧(obs13/action3/speed_target=1.5),
+     C++ `dkcpp gate2` PASS,`max_obs_diff=0`、`max_act_diff=1.49012e-07`、fails=0
+     (`gate2_record_13d_3d.log`、`cpp_gate2_13d_3d.log`、`replay_13d_3d.jsonl`)。
+     ② 为覆盖非零第三动作列,从烟训 3D 模型复制一份**仅用于链路探针的 brake 偏置副本**
+     (`brake_3d_probe_bias.zip`,将 action_net 第 3 行权重×0.25、bias 置 0.35,非实验模型):录 256 帧,
+     brake 均值 0.325(min 0.320),C++ gate2 PASS,`max_obs_diff=0`、`max_act_diff=1.19209e-07`
+     (`cpp_gate2_13d_3d_brakepos.log`)。同一偏置副本跑 C++ gate4 烟测,逐局 `max_brake≈0.32`、
+     `brake_sum>18.7`,证明第三维 brake 经 C++ 实际发到 sim;JSON 字段与逐局累加复核通过
+     (`cpp_gate4_bias_brake.log`)。原 3D 烟训模型 gate4 烟测接口也通过(其确定性 brake clip 到 0,
+     `cpp_gate4_smoke_3d.log`)。
+   - 旧模型回归:旧 8D `cpp_delay20j.onnx + cpp_replay.jsonl` gate2 PASS(847 帧,obs diff 0,
+     act diff 1.13249e-6);旧 12D `inflight_main.onnx + inflight_main_replay.jsonl` gate2 PASS
+     (5002 帧,obs diff 0,act diff 6.55651e-7;另有 `inflight_gate` 706 帧回放亦 PASS)。
+     日志 `old8_gate2.log`、`old12_gate2.log`。C++ gate4 旧 8D/12D 模型各跑 1 局烟测接口 exit 0,
+     obs_dim=8/12、action_dim=2、brake 恒 0(`old8_gate4_smoke.log`、`old12_gate4_smoke.log`)。
+
+### 未执行项与边界说明
+- **未启动** 200k(或 1M)长训;200k 门两臂对比、ep_len≥90%/快死/mean_speed/lowspeed 判定未执行。
+  4096 步烟训未达 50k,因此 `TargetTrackCallback` 的 50k 输出经合成 50k 单测验证,未做真训 50k 实测。
+- **未执行** 终验 C++20ms `8100×50 + 8200×25`、1.5 终验成功率/crash/mean_speed 门与 1.8 拉伸;
+  上述 gate4 烟测仅 1–2 局、40–80 步,模型未收敛或为链路偏置副本,结果不能拿来过门。
+- 联机测试结束后已核对 9730、9731、9091 均无 LISTEN,无残留 `donkey_sim`/`rl_train` 进程;9091 未连接。
+- 未 commit、未 push、未改 `requirements.txt`、未改 Unity 工程/`TcpCarHandler.cs`(其 restart_race
+  未提交 diff 原样保留);`src/rl_eval.py` 的阶段0未提交改动保留并在其上扩展,`src/test_rl_eval.py` 未删改。
+  待主智能体验收后在 fork 仓库 commit,再统一更新 sdsandbox `requirements.txt` 的 fork pin。
+
+
+## [SPEEDCMD] 双臂长训 200k 硬门 + 1M 连续完成 + ONNX/gate2（2026-12-27）
+
+### 先决与配方核对
+- 起训前 9710–9713 / 9720–9723 / 9730 / 9731 均无 LISTEN；9091 全程未连接、无 LISTEN。
+- `import gym_donkeycar` 实测指向 fork `/Users/hwp/Dev/DKC/GymDonkeyCar/gym_donkeycar/__init__.py`。
+- 9730 起 `--rl` sim 运行 `python3 src/rl_smoke_test.py --port 9730`：**24/24 PASS**
+  （`outputs/speedcmd_run/smoke9730.log`），测后按端口清理。
+- 两臂均 `--steps 1000000 --envs 4 --eval-envs 0 --seed 1 --action-delay 1 --action-jitter 3
+  --obs-inflight --speed-targets 1.0 1.5 1.8 --speed-track-reward`，默认 `sync_mode=True`、
+  `time_step=0.05`、PPO `learning_rate=3e-4`、`train_time_limit=2500`；从头训练（`resume=None`，
+  无 resume、无中断重启）。对照 `--port-base 9710 --run-name speedcmd_ctrl`，主臂
+  `--port-base 9720 --run-name speedcmd_brake --enable-brake`。未加 speed_bonus/crash_penalty/no_progress。
+- 注：预注册代码 `TargetTrackCallback` 实际打印标签为 `[SPEEDCMD] step=...`（任务书称 `[TARGETTRACK]` 行），
+  未改代码，按该 50k 行与 25k ckpt 监控。TensorBoard 隔离目录为 `outputs/rl_tb/speedcmd_ctrl_1` 与
+  `outputs/rl_tb/speedcmd_brake_1`；ckpt 目录分别为 `outputs/rl_ckpt_speedcmd_{ctrl,brake}`（25k–1M 每 25k 一档齐）。
+
+### 200k 硬门（两臂均到达 200k 后判定，原进程继续跑）
+| 50k 窗口 | mean_speed | target | MAE | lowspeed_frac | eps | crash_rate | ep_len | ep_rew |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| ctrl 50k | 0.5608 | 1.4511 | 0.9932 | 0.2662 | 521 | 1.0000 | 95.3 | 18.81 |
+| ctrl 100k | 0.6898 | 1.4098 | 0.8480 | 0.2064 | 434 | 1.0000 | 115.4 | 30.63 |
+| ctrl 150k | 0.6373 | 1.4403 | 0.9032 | 0.2250 | 329 | 1.0000 | 151.8 | 40.40 |
+| ctrl 200k | 0.5811 | 1.4400 | 0.9274 | 0.2584 | 263 | 1.0000 | 187.3 | 48.10 |
+| brake 50k | 0.3748 | 1.4512 | 1.1355 | 0.5409 | 292 | 0.9966 | 169.8 | 22.53 |
+| brake 100k | 0.7031 | 1.4300 | 0.8532 | 0.2947 | 445 | 1.0000 | 112.5 | 27.62 |
+| brake 150k | 0.6839 | 1.3844 | 0.7596 | 0.1899 | 234 | 1.0000 | 211.7 | 64.64 |
+| brake 200k | 0.7934 | 1.4002 | 0.6378 | 0.0503 | 178 | 1.0000 | 282.3 | 105.12 |
+
+- **硬门 PASS**：主臂 200k `ep_len=282.3` / 对照 `187.3` = **1.5072（≥0.90）**；主臂 `ep_len` 远离 <80
+  且 150k→200k 上升（随后 250k 达 428.1），`ep_rew` 同步上升，无「reward 升 ep_len 显著降」；
+  `mean_speed=0.7934`（对照 0.5811），`lowspeed_frac=0.0503`（对照 0.2584，自身 50k 为 0.5409），无抱刹假过门。
+- 200k 快照（非冠军，防覆盖复制并 PPO.load 验证 `num_timesteps=200000`）：
+  - `outputs/rl_halloffame/SPEEDCMD_CANARY_ctrl_200000_steps.zip`（obs 13 / act 2，sha256 `4d8f80d3c8276d20c94b41f8da6a6547d73bfed5b0a5ae4ce0d8add9f88a79a2`）
+  - `outputs/rl_halloffame/SPEEDCMD_CANARY_brake_200000_steps.zip`（obs 13 / act 3，sha256 `9d5d0ffa7409857fb0fe994d23720f295e69fa9031129e10e128d4778d8cb3f9`）
+
+### 1M 连续跑完结果
+两臂均正常退出 exit 0，最终日志 `[rl_train] done`。因 PPO `n_steps=512 × envs=4 = 2048` 粒度，
+`learn(1_000_000)` 跑满 489 次 rollout，最终 `num_timesteps=1001472`（两臂相同）。
+
+| 指标 | ctrl 1M | brake 1M |
+|---|---|---|
+| 墙钟耗时 | 33m15s | 27m38s |
+| 50k 窗 mean_speed / target / MAE | 0.8905 / 1.4163 / 0.5734 | 1.0562 / 1.4000 / 0.4001 |
+| 50k 窗 lowspeed_frac / crash_rate / eps | 0.0313 / 1.0000 / 123 | 0.0049 / 0.9455 / 55 |
+| 50k 窗 ep_len / ep_rew | 404.9 / 175.73 | 943.2 / 554.43 |
+| 末 rollout ep_len / ep_rew | 408 / 175 | 1.19e+03（≈1190）/ 707 |
+| 全程 lr | 恒 0.0003 | 恒 0.0003 |
+| 后半程 fps 范围 | 442–504 | 530–607 |
+
+### 模型 / ONNX / 日志路径与校验
+- 最终模型：
+  - `outputs/rl_speedcmd_ctrl.zip`（sha256 `4f3ee771c27adbe69e735c950dbea4ce62cf566734ca4b3bafc679d5924fc7e4`）
+  - `outputs/rl_speedcmd_brake.zip`（sha256 `578657cabab990b5006cfd18af0d9e6d9bb02a58420442769bcc673d38e4b81e`）
+- ONNX（`src/export_onnx.py` 内置 16 组随机观测 ReferenceEvaluator vs SB3 predict 均通过，spec `num_check_cases=16`）：
+  - `outputs/rl_export/speedcmd_ctrl.onnx`（obs=13/action=2，sha256 `27ad6409510daee3f5eac31a12cf7d8e6236876232c6da0d00b7ed87bfb629df`）
+  - `outputs/rl_export/speedcmd_brake.onnx`（obs=13/action=3，sha256 `c92d540fdc7e12bdb0a355f6f4a79b8c46765c16889e407f34c58b886c369d1e`）
+  - 导出日志 `outputs/speedcmd_run/export_ctrl.log`、`export_brake.log`；同名 `.spec.json` 已生成。
+- 训练日志：`outputs/speedcmd_ctrl_train.log`、`outputs/speedcmd_brake_train.log`（未用管道 tail）。
+
+### C++ gate2（9731 有窗 sim，两臂各新起实例、串行录制，离线 dkcpp 回放；未跑 gate4）
+- ctrl：`inflight_record.py --speed-target 1.5 --steps 500 --episodes 2 --seed 8100` 录 1002 帧（2 局均满 500 步未 done），
+  `dkcpp gate2` **PASS**：`obs_dim=13 action_dim=2`，`max_obs_diff=0`（fails=0），
+  `max_act_diff=6.55651e-07`（<1e-4，fails=0）。
+  证据：`outputs/speedcmd_run/record_ctrl.log`、`replay_ctrl.jsonl`、`cpp_gate2_ctrl.log`。
+- brake：加 `--enable-brake` 录 1002 帧（2 局均满 500 步未 done），`dkcpp gate2` **PASS**：
+  `obs_dim=13 action_dim=3`，`max_obs_diff=0`（fails=0），`max_act_diff=1.01328e-06`（<1e-4，fails=0）。
+  且第三维 brake 非零（mean=0.5536、min=0、max=1.0，633/1002 帧非零），同时覆盖非零刹车链路与最终模型一致性。
+  证据：`outputs/speedcmd_run/record_brake.log`、`replay_brake.jsonl`、`cpp_gate2_brake.log`。
+
+### 异常与处置记录
+1. **瞬时/阶段性 fps >600（已查 sim 存活，非假步进）**：主臂前 ~20k 步 fps 648–766（当时窗口/rollout ep_len
+   达 400–540、reset 频率低），随后平稳回落；950k 后长回合阶段又出现 599–607（ep_len≈1.2k–1.5k）。
+   每次触发均核 sim：8 端口全 LISTEN、4 个进程各 ~42–45% CPU、`total_timesteps` 每 ~3s 稳定 +2048、
+   `time_elapsed` 线性增长、`ep_rew` 未冻结。对照全程 290–504。无假步进。
+2. **中途 ep_len 波动后恢复（非快死）**：主臂 50k 窗 ep_len 在 250k→300k→350k 为 428.1→350.6→323.2
+   （距峰值 -24.5%），400k 回升至 365.4；600k→650k 为 1132.3→637.8（单窗回落 -43.7%，同期 reward 也回落、
+   mean_speed 反升至 1.0505、lowspeed_frac 0.0067），700k 即回升至 845.1；早期 rollout ep_len 亦在 ~73k
+   一度降至 ~96 后恢复。200k 门前与门后均无单调快死；未触发 SIGINT 保命存档，两臂均原生跑完。
+3. **训练退出后 worker sim 残留**：两臂 `rl_train` 保存最终模型退出后，对应 4 个 `-batchmode -nographics --rl`
+   sim 进程仍 LISTEN（fork/close 链未杀掉子进程）。均严格按端口 `lsof -tiTCP:<ports> | xargs kill`
+   清理（先 TERM 后确认，必要时 KILL），全程未用 `pkill`。
+4. 结束后复查 9710–9713 / 9720–9723 / 9730 / 9731 / 9091 全部 FREE，`ps` 无 `donkey_sim`/`rl_train.py`/
+   `inflight_record.py` 残留。未 commit、未 push、未改预注册配方、未改 `TcpCarHandler.cs`，未做 gate4。

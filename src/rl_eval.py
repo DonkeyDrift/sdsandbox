@@ -10,6 +10,7 @@
 """
 
 import argparse
+import hashlib
 import os
 
 import numpy as np
@@ -182,6 +183,92 @@ class RecorderWrapper(gym.Wrapper):
         return ep_dir
 
 
+def _model_sha256(path):
+    if not path or not os.path.isfile(path):
+        return None
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _update_distance(prev_pos, pos, dist):
+    if dist is None or pos is None:
+        return None, None
+    try:
+        arr = np.asarray(pos, dtype=np.float64).reshape(-1)
+    except (TypeError, ValueError):
+        return None, None
+    if arr.size == 0 or not np.isfinite(arr).all():
+        return None, None
+    if prev_pos is not None and prev_pos.shape == arr.shape:
+        dist += float(np.linalg.norm(arr - prev_pos))
+    return arr, dist
+
+
+def _is_success(steps, reason, parked, max_steps):
+    return (not parked and reason in ("max_steps", "truncated")
+            and steps >= max_steps)
+
+
+def _build_eval_summary(results, args, model_sha256=None):
+    n = len(results)
+    valid = [r for r in results if not r["parked"]]
+    avg_r = sum(r["reward"] for r in valid) / max(len(valid), 1)
+    avg_l = sum(r["steps"] for r in valid) / max(len(valid), 1)
+    avg_s = sum(r["mean_speed"] for r in valid) / max(len(valid), 1)
+    crashed = sum(1 for r in valid if r["reason"].startswith("terminated"))
+    laps = sum(r["lap"] for r in valid)
+    parked_eps = sum(1 for r in results if r["parked"])
+    success_n = sum(1 for r in results if r["success"])
+    crashed_all = sum(1 for r in results if r["reason"].startswith("terminated"))
+    dists_all = [r["distance_m"] for r in results if r["distance_m"] is not None]
+    dists_valid = [r["distance_m"] for r in valid if r["distance_m"] is not None]
+    seeds = [r.get("seed", (args.seed_base + i) if args.seed_base is not None else (args.seed + i))
+             for i, r in enumerate(results)]
+    return {
+        "episodes": n, "valid_episodes": len(valid),
+        "parked_episodes": parked_eps,
+        "avg_reward": round(avg_r, 1), "avg_steps": round(avg_l, 1),
+        "mean_speed": round(avg_s, 3),
+        "progress_gate": args.progress_gate, "park_epsilon": args.park_epsilon,
+        "crash_episodes": crashed,
+        "crash_rate": round(crashed / max(len(valid), 1), 3), "laps": laps,
+        "max_steps": args.max_steps,
+        "per_episode": [{"reward": round(r["reward"], 1), "steps": r["steps"],
+                         "mean_speed": round(r["mean_speed"], 3),
+                         "parked": r["parked"], "reason": r["reason"],
+                         "seed": seeds[i],
+                         "distance_m": (round(r["distance_m"], 3)
+                                        if r["distance_m"] is not None else None)}
+                        for i, r in enumerate(results)],
+        "seeds": seeds,
+        "success_rate": round(success_n / max(n, 1), 3),
+        "crash_rate_all": round(crashed_all / max(n, 1), 3),
+        "parked_rate": round(parked_eps / max(n, 1), 3),
+        "avg_steps_all": round(sum(r["steps"] for r in results) / max(n, 1), 1),
+        "avg_reward_all": round(sum(r["reward"] for r in results) / max(n, 1), 1),
+        "mean_speed_all": round(sum(r["mean_speed"] for r in results) / max(n, 1), 3),
+        "avg_distance_all": round(sum(dists_all) / len(dists_all), 3) if dists_all else None,
+        "avg_distance_valid": (round(sum(dists_valid) / len(dists_valid), 3)
+                               if dists_valid else None),
+        "config": {
+            "model": args.model, "level": args.level,
+            "sync_mode": args.sync_mode, "time_step": args.time_step,
+            "ctl_step": args.ctl_step, "cam_res": list(args.cam_res),
+            "state_obs": args.state_obs, "frame_stack": args.frame_stack,
+            "max_steps": args.max_steps,
+            "progress_gate": args.progress_gate, "park_epsilon": args.park_epsilon,
+            "action_repeat": args.action_repeat, "seed_base": args.seed_base,
+            "seed": args.seed,
+            "enable_brake": args.enable_brake, "speed_target": args.speed_target,
+            "obs_inflight": args.obs_inflight,
+            "model_sha256": model_sha256,
+        },
+    }
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Evaluate a trained PPO policy against DonkeySim")
     parser.add_argument("--model", default="outputs/rl_ppo.zip", help="模型路径")
@@ -230,11 +317,19 @@ def parse_args():
     parser.add_argument("--park-epsilon", type=float, default=2.0,
                         help="自动防停车:--record 末 16 帧相邻灰度 L1 均值差 < 此值判 parked(标定值)")
     parser.add_argument("--record-frames", type=int, default=24, help="每局保留的末尾帧数(默认 24)")
+    parser.add_argument("--enable-brake", action="store_true", default=False,
+                        help="环境动作空间扩为 [steer, throttle, brake](默认关)")
+    parser.add_argument("--speed-target", type=float, default=None,
+                        help="固定目标速度(米/秒),base8 后追加 target/10(默认不加)")
+    parser.add_argument("--obs-inflight", action="store_true", default=False,
+                        help="观测末尾追加策略最近 2 步 steer/throttle(inflight 只做观测增广,不加动作延迟)")
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
+    if args.speed_target is not None and args.speed_target <= 0:
+        raise SystemExit("--speed-target 必须 > 0")
 
     # pilot 模式:强制视觉观测,默认 cam-res 对齐 pilot 原生 (240,320)
     if args.pilot:
@@ -260,6 +355,10 @@ def main():
     }
     if args.ctl_step > 0:
         conf["ctl_step_ms"] = args.ctl_step  # 量化异步控制(相位协议)
+    if args.enable_brake:
+        conf["enable_brake"] = True
+    if args.speed_target is not None:
+        conf["speed_target"] = args.speed_target
     if not args.state_obs:
         conf["cam_resolution"] = (args.cam_res[0], args.cam_res[1], 3)
         conf["cam_config"] = {"img_enc": "JPG"}  # 触发 fork 的 img_w/h 注入块(否则 sim 恒 120×160)
@@ -275,6 +374,10 @@ def main():
     print("[rl_eval] 连接 127.0.0.1:%d sync=%s state_obs=%s level=%s" %
           (args.port, args.sync_mode, args.state_obs, args.level))
     env = gym.make(env_id, conf=conf)
+    if args.obs_inflight:
+        from rl_train import ActionDelayWrapper
+        env = ActionDelayWrapper(env, delay=0, jitter=0, obs_inflight=True)
+        print("[rl_eval] obs_inflight 开启(纯观测增广,动作延迟 0)")
     if args.frame_stack > 0:
         from gymnasium.wrappers import FrameStackObservation
         env = MergeStack(FrameStackObservation(env, stack_size=args.frame_stack))
@@ -313,11 +416,11 @@ def main():
         return sum(d) / len(d)
 
     results = []
-    parked_eps = 0
     for ep in range(args.episodes):
         ep_seed = (args.seed_base + ep) if args.seed_base is not None else (args.seed + ep)
         obs, _ = env.reset(seed=ep_seed)
         total, steps, reason, spd_sum = 0.0, 0, "max_steps", 0.0
+        dist, prev_pos = 0.0, None
         while steps < args.max_steps:
             action, _ = model.predict(obs, deterministic=True)
             for _ in range(args.action_repeat):
@@ -327,6 +430,7 @@ def main():
                 total += reward
                 steps += 1
                 spd_sum += float(info.get("speed", 0.0))
+                prev_pos, dist = _update_distance(prev_pos, info.get("pos"), dist)
                 if terminated or truncated:
                     break
             if terminated:
@@ -350,40 +454,25 @@ def main():
         frame_diff = detect_park(rec_dir, args.park_epsilon) if rec_dir else None
         if frame_diff is not None and frame_diff < args.park_epsilon:
             parked = True
-        results.append((total, steps, reason, info.get("lap", 0), mean_speed, parked))
+        success = _is_success(steps, reason, parked, args.max_steps)
+        results.append({"reward": total, "steps": steps, "reason": reason,
+                        "seed": ep_seed, "lap": info.get("lap", 0), "mean_speed": mean_speed,
+                        "parked": parked, "distance_m": dist, "success": success})
         tag = " PARKED(fail)" if parked else ""
-        print("[rl_eval] ep%d (seed=%d): reward=%.1f steps=%d mean_speed=%.2f%s -> %s"
-              % (ep, ep_seed, total, steps, mean_speed, tag, reason))
+        dist_str = "%.2f" % dist if dist is not None else "None"
+        print("[rl_eval] ep%d (seed=%d): reward=%.1f steps=%d mean_speed=%.2f distance=%s%s -> %s"
+              % (ep, ep_seed, total, steps, mean_speed, dist_str, tag, reason))
         if rec_dir:
             print("[rl_eval] 现场 -> %s%s" % (rec_dir, " 帧差=%.2f" % frame_diff if frame_diff is not None else ""))
-        if parked:
-            parked_eps += 1
 
     env.close()
-    valid = [r for r in results if not r[5]]
-    avg_r = sum(r[0] for r in valid) / max(len(valid), 1)
-    avg_l = sum(r[1] for r in valid) / max(len(valid), 1)
-    avg_s = sum(r[4] for r in valid) / max(len(valid), 1)
-    crashed = sum(1 for r in valid if r[2].startswith("terminated"))
-    laps = sum(r[3] for r in valid)
+    summary = _build_eval_summary(results, args, _model_sha256(args.model))
     print("[rl_eval] 有效局 %d/%d(parked 剔除 %d) 平均 reward=%.1f 平均步数=%.0f 平均速度=%.2f"
-          % (len(valid), len(results), parked_eps, avg_r, avg_l, avg_s))
+          % (summary["valid_episodes"], summary["episodes"], summary["parked_episodes"],
+             summary["avg_reward"], summary["avg_steps"], summary["mean_speed"]))
     if args.json:
         import json as _json
-        print("RL_EVAL_JSON " + _json.dumps({
-            "episodes": len(results), "valid_episodes": len(valid),
-            "parked_episodes": parked_eps,
-            "avg_reward": round(avg_r, 1), "avg_steps": round(avg_l, 1),
-            "mean_speed": round(avg_s, 3),
-            "progress_gate": args.progress_gate, "park_epsilon": args.park_epsilon,
-            "crash_episodes": crashed,
-            "crash_rate": round(crashed / max(len(valid), 1), 3), "laps": laps,
-            "max_steps": args.max_steps,
-            "per_episode": [{"reward": round(r[0], 1), "steps": r[1], "mean_speed": round(r[4], 3),
-                             "parked": r[5], "reason": r[2][:40]} for r in results],
-            "seeds": (list(range(args.seed_base, args.seed_base + args.episodes))
-                      if args.seed_base is not None else None),
-        }))
+        print("RL_EVAL_JSON " + _json.dumps(summary))
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
-// ONNX Runtime(C API)策略推理封装:obs(1xN float32) -> [steering, throttle]。
-// N 从模型输入 shape 自动读取(状态量 8 / INFLIGHT 增强 12),与 src/export_onnx.py
-// 的导出一致("obs"/"action"),单线程执行配置优先低延迟。
+// ONNX Runtime(C API)策略推理封装:obs(1xN float32) -> [steering, throttle(, brake)]。
+// N 从模型输入 shape 自动读取(8/9/12/13),动作维从输出 shape 自动读取(2/3),
+// 与 src/export_onnx.py 的导出一致("obs"/"action"),单线程执行配置优先低延迟。
 #pragma once
 
 #include <array>
@@ -22,9 +22,9 @@ public:
         OrtSessionOptions* opts = nullptr;
         st = api_->CreateSessionOptions(&opts);
         check(st);
-        api_->SetIntraOpNumThreads(opts, 1);
-        api_->SetInterOpNumThreads(opts, 1);
-        api_->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_ALL);
+        check(api_->SetIntraOpNumThreads(opts, 1));
+        check(api_->SetInterOpNumThreads(opts, 1));
+        check(api_->SetSessionGraphOptimizationLevel(opts, ORT_ENABLE_ALL));
 #ifdef _WIN32
         std::wstring wpath(model_path.begin(), model_path.end());
         st = api_->CreateSession(env_, wpath.c_str(), opts, &sess_);
@@ -38,30 +38,18 @@ public:
         check(st);
 
         size_t n_in = 0, n_out = 0;
-        api_->SessionGetInputCount(sess_, &n_in);
-        api_->SessionGetOutputCount(sess_, &n_out);
+        check(api_->SessionGetInputCount(sess_, &n_in));
+        check(api_->SessionGetOutputCount(sess_, &n_out));
         if (n_in != 1 || n_out < 1)
             throw std::runtime_error("unexpected onnx io counts: in=" +
                                      std::to_string(n_in) + " out=" + std::to_string(n_out));
 
-        // 读输入 obs 维度:shape 期望 [1, N]
-        OrtTypeInfo* typeinfo = nullptr;
-        st = api_->SessionGetInputTypeInfo(sess_, 0, &typeinfo);
-        check(st);
-        const OrtTensorTypeAndShapeInfo* tinfo = nullptr;
-        st = api_->CastTypeInfoToTensorInfo(typeinfo, &tinfo);
-        check(st);
-        size_t n_dim = 0;
-        st = api_->GetDimensionsCount(tinfo, &n_dim);
-        check(st);
-        std::vector<int64_t> dims(n_dim);
-        st = api_->GetDimensions(tinfo, dims.data(), n_dim);
-        check(st);
-        api_->ReleaseTypeInfo(typeinfo);
-        if (n_dim != 2 || (dims[0] != 1 && dims[0] != -1) || (dims[1] != 8 && dims[1] != 12))
-            throw std::runtime_error("unexpected obs shape dim=" + std::to_string(n_dim) +
-                                     " last=" + (n_dim ? std::to_string(dims.back()) : "?"));
-        obs_dim_ = dims[1];
+        obs_dim_ = read_last_dim(true);
+        if (obs_dim_ != 8 && obs_dim_ != 9 && obs_dim_ != 12 && obs_dim_ != 13)
+            throw std::runtime_error("unexpected obs last dim=" + std::to_string(obs_dim_));
+        act_dim_ = read_last_dim(false);
+        if (act_dim_ != 2 && act_dim_ != 3)
+            throw std::runtime_error("unexpected action last dim=" + std::to_string(act_dim_));
     }
 
     ~Policy() {
@@ -73,8 +61,9 @@ public:
     Policy& operator=(const Policy&) = delete;
 
     int64_t obs_dim() const { return obs_dim_; }
+    int64_t act_dim() const { return act_dim_; }
 
-    std::array<float, 2> infer(const float* obs, int64_t n) {
+    std::vector<float> infer(const float* obs, int64_t n) {
         if (n != obs_dim_)
             throw std::runtime_error("obs dim mismatch: got " + std::to_string(n) +
                                      " model expects " + std::to_string(obs_dim_));
@@ -92,18 +81,40 @@ public:
         api_->ReleaseValue(tensor);
         check(st);
 
-        float* data = nullptr;
-        api_->GetTensorMutableData(outs[0], reinterpret_cast<void**>(&data));
-        std::array<float, 2> action{data[0], data[1]};
+        void* raw = nullptr;
+        st = api_->GetTensorMutableData(outs[0], &raw);
+        check(st);
+        const float* data = static_cast<const float*>(raw);
+        std::vector<float> action(data, data + act_dim_);
         api_->ReleaseValue(outs[0]);
         return action;
     }
 
-    std::array<float, 2> infer(const std::vector<float>& obs) {
+    std::vector<float> infer(const std::vector<float>& obs) {
         return infer(obs.data(), static_cast<int64_t>(obs.size()));
     }
 
 private:
+    int64_t read_last_dim(bool input) {
+        OrtTypeInfo* typeinfo = nullptr;
+        OrtStatus* st = input ? api_->SessionGetInputTypeInfo(sess_, 0, &typeinfo)
+                              : api_->SessionGetOutputTypeInfo(sess_, 0, &typeinfo);
+        check(st);
+        const OrtTensorTypeAndShapeInfo* tinfo = nullptr;
+        st = api_->CastTypeInfoToTensorInfo(typeinfo, &tinfo);
+        check(st);
+        size_t n_dim = 0;
+        st = api_->GetDimensionsCount(tinfo, &n_dim);
+        check(st);
+        std::vector<int64_t> dims(n_dim);
+        st = api_->GetDimensions(tinfo, dims.data(), n_dim);
+        check(st);
+        api_->ReleaseTypeInfo(typeinfo);
+        if (n_dim != 2 || (dims[0] != 1 && dims[0] != -1))
+            throw std::runtime_error("expected rank-2 model io, got dims=" + std::to_string(n_dim));
+        return dims[1];
+    }
+
     void check(OrtStatus* st) {
         if (st != nullptr) {
             std::string msg = api_->GetErrorMessage(st);
@@ -117,6 +128,7 @@ private:
     OrtSession* sess_ = nullptr;
     OrtMemoryInfo* meminfo_ = nullptr;
     int64_t obs_dim_ = 8;
+    int64_t act_dim_ = 2;
 };
 
 }  // namespace dk

@@ -75,6 +75,18 @@ def parse_args():
     parser.add_argument("--speed-bonus", type=float, default=0.0,
                         help="FASTSAFE 速度杠杆(奖励速度项):每步 reward += k*max(forward_vel,0)。"
                              "默认 0=不包装不加回调,与旧行为逐位一致(保护历史基线);流 C 用 0.5")
+    parser.add_argument("--enable-brake", action="store_true", default=False,
+                        help="三维动作 [steer, throttle, brake],brake ∈ [0,1](默认关=二维动作)")
+    speed_group = parser.add_mutually_exclusive_group()
+    speed_group.add_argument("--speed-target", type=float, default=None,
+                             help="固定目标速度(米/秒),观测在 base8 后追加 target/10")
+    speed_group.add_argument("--speed-targets", type=float, nargs="+", default=None,
+                             help="每 reset 均匀抽样目标速度候选列表(预注册用 1.0 1.5 1.8)")
+    parser.add_argument("--speed-track-reward", action="store_true", default=False,
+                        help="非终止步奖励替换为 center*track*weight(需 --speed-target 或 --speed-targets;"
+                             "与 --speed-bonus 互斥,不开 no_progress)")
+    parser.add_argument("--speed-track-weight", type=float, default=1.0,
+                        help="--speed-track-reward 权重(默认 1.0)")
     parser.add_argument("--img-enc", default="none", help="无图像观测时的 cam_config img_enc(默认 none)")
     parser.add_argument("--time-step", type=float, default=0.05, help="同步步进步长(秒)")
     parser.add_argument("--spawn", dest="spawn", action="store_true", default=True, help="随机出生到赛道节点(默认)")
@@ -104,8 +116,8 @@ def parse_args():
                         help="延迟抖动域随机(需配 --action-delay):每步从最近 K 个动作里均匀随机执行一个,"
                              "覆盖真实异步的时钟抖动/控制丢帧(策略动作偶发被跳过或重复)")
     parser.add_argument("--obs-inflight", action="store_true", default=False,
-                        help="INFLIGHT 实验:观测追加策略最近 2 步输出 [a_{k-1},a_{k-2}],8→12 维;"
-                             "需配 --action-delay(死时间等价框架)")
+                        help="INFLIGHT 实验:观测追加策略最近 2 步 steer/throttle,8→12 维"
+                             "(有 speed_target 时 9→13 维);需配 --action-delay")
     parser.add_argument("--seed", type=int, default=1, help="训练/出生随机种子")
     parser.add_argument("--save", default=None, help="最终模型保存路径(默认 outputs/rl_<algo>.zip)")
     parser.add_argument("--tb", default="outputs/rl_tb", help="tensorboard 日志目录")
@@ -121,6 +133,26 @@ def parse_args():
     parser.add_argument("--bc-anneal-to", type=int, default=100000,
                         help="λ 线性退火终点(步,降到 0)")
     return parser.parse_args()
+
+
+def validate_speed_args(args):
+    st = getattr(args, "speed_target", None)
+    sts = getattr(args, "speed_targets", None)
+    if st is not None and sts is not None:
+        raise ValueError("--speed-target 与 --speed-targets 互斥")
+    if st is not None and st <= 0:
+        raise ValueError("--speed-target 必须 > 0")
+    if sts is not None and (len(sts) == 0 or any(v <= 0 for v in sts)):
+        raise ValueError("--speed-targets 必须是非空正数列表")
+    if getattr(args, "speed_track_reward", False):
+        if st is None and sts is None:
+            raise ValueError("--speed-track-reward 需要 --speed-target 或 --speed-targets")
+        if getattr(args, "speed_bonus", 0.0) > 0:
+            raise ValueError("--speed-track-reward 与 --speed-bonus 互斥")
+        if getattr(args, "no_progress_timeout", 0.0) > 0:
+            raise ValueError("--speed-track-reward 不与 --no-progress-timeout 叠加")
+        if getattr(args, "speed_track_weight", 1.0) <= 0:
+            raise ValueError("--speed-track-weight 必须 > 0")
 
 
 def make_env(rank: int, args, spawn_cfg, headless, img_enc, time_limit=None):
@@ -157,6 +189,12 @@ def make_env(rank: int, args, spawn_cfg, headless, img_enc, time_limit=None):
         if args.no_progress_timeout > 0:
             conf["no_progress_timeout"] = args.no_progress_timeout  # 奖励 v2 杀停车
             conf["no_progress_dist"] = args.no_progress_dist
+        if getattr(args, "enable_brake", False):
+            conf["enable_brake"] = True
+        if getattr(args, "speed_target", None) is not None:
+            conf["speed_target"] = args.speed_target
+        elif getattr(args, "speed_targets", None) is not None:
+            conf["speed_targets"] = list(args.speed_targets)
         env = gym.make("donkey-mountain-track-v0", conf=conf)
         if args.cam_dr:
             if args.state_obs:
@@ -165,11 +203,13 @@ def make_env(rank: int, args, spawn_cfg, headless, img_enc, time_limit=None):
         if args.action_hold_prob > 0:
             env = StickyActionWrapper(env, hold_prob=args.action_hold_prob,
                                       hold_max=args.action_hold_max)
-        if args.action_delay > 0:
+        if args.action_delay > 0 or getattr(args, "obs_inflight", False):
             env = ActionDelayWrapper(env, delay=args.action_delay, jitter=args.action_jitter,
-                                     obs_inflight=args.obs_inflight)
+                                     obs_inflight=getattr(args, "obs_inflight", False))
         if args.speed_bonus > 0:
             env = SpeedBonusWrapper(env, k=args.speed_bonus)  # FASTSAFE 速度杠杆(默认不包装)
+        if getattr(args, "speed_track_reward", False):
+            env = SpeedTrackRewardWrapper(env, weight=args.speed_track_weight, max_cte=args.max_cte)
         if time_limit:
             # 本环境不自带步数上限(只 terminated 不 truncated);EvalCallback 的
             # evaluate_policy 没有步数预算,好策略永不撞墙会把评测永远挂住。
@@ -216,8 +256,9 @@ class ActionDelayWrapper(gym.Wrapper):
     的区别:后者是"保持并丢弃"奇数步动作,不是延迟——本类才是延迟语义。
     jitter>0(域随机):每步从最近 jitter 个已入队动作里均匀随机执行一个,
     覆盖真实异步的时钟抖动与控制丢帧(动作偶发被重复执行或跳过)。
-    obs_inflight=True(INFLIGHT 实验):观测追加策略最近 2 步输出
-    [a_{k-1}.steer, a_{k-1}.thr, a_{k-2}.steer, a_{k-2}.thr],8→12 维。
+    obs_inflight=True(INFLIGHT 实验):观测追加策略最近 2 步输出的 steer/throttle
+    [a_{k-1}.steer, a_{k-1}.thr, a_{k-2}.steer, a_{k-2}.thr];3D 动作也只取 [:2]。
+    无目标速度时 8→12 维,有目标速度(fork 已加 target/10 成 9 维)时 9→13 维。
     增强发生在 wrapper 层(策略视角),非 fork 层(延迟动作视角)——
     策略要看到的是自己输出了什么,不是延迟后执行了什么。"""
 
@@ -236,7 +277,7 @@ class ActionDelayWrapper(gym.Wrapper):
         import collections
         base = self.delay + (self.jitter or 0)
         # obs_inflight 需要至少 2 个历史槽,否则 delay+jitter<2 时 a_{k-2} 恒零
-        maxlen = max(base, 2) if self.obs_inflight else base
+        maxlen = max(base, 2) if (self.obs_inflight or self.delay == 0) else base
         self._buf = collections.deque([None] * self.delay, maxlen=maxlen)
 
     def reset(self, **kwargs):
@@ -258,8 +299,10 @@ class ActionDelayWrapper(gym.Wrapper):
     def step(self, action):
         if self._buf is None:
             self._fresh()
-        self._buf.append(action)
-        if self.jitter and len(self._buf) > 1:
+        self._buf.append(np.asarray(action, dtype=np.float32).copy())
+        if self.delay == 0 and not self.jitter:
+            old = action
+        elif self.jitter and len(self._buf) > 1:
             k = min(self.jitter, len(self._buf) - 1)
             idx = int(self.env.unwrapped.np_random.integers(0, k))
             old = list(self._buf)[-2 - idx]  # 延迟 1..jitter(不含 0,贴近真实协议)
@@ -278,9 +321,11 @@ def inflight_pair(recent):
     """INFLIGHT 共享增广:recent 为旧→新的动作列表(step 内 append(a_k) 之后),
     返回 [最新, 次新] = ([a_k], [a_{k-1}]),None/不足补零。
     决策 k+1 的观测含 [a_k, a_{k-1}] ≡ 任务书"决策 k 视角在飞 [a_{k-1}, a_{k-2}"]。
-    wrapper._augment 与 inflight_record.py 复用本函数保证两侧同序。"""
-    a_prev = np.asarray(recent[-1], dtype=np.float32) if len(recent) >= 1 and recent[-1] is not None else np.zeros(2, dtype=np.float32)
-    a_prev2 = np.asarray(recent[-2], dtype=np.float32) if len(recent) >= 2 and recent[-2] is not None else np.zeros(2, dtype=np.float32)
+    wrapper._augment 与 inflight_record.py 复用本函数保证两侧同序;3D 动作截取 [:2]。"""
+    a_prev = (np.asarray(recent[-1], dtype=np.float32)[:2]
+              if len(recent) >= 1 and recent[-1] is not None else np.zeros(2, dtype=np.float32))
+    a_prev2 = (np.asarray(recent[-2], dtype=np.float32)[:2]
+               if len(recent) >= 2 and recent[-2] is not None else np.zeros(2, dtype=np.float32))
     return a_prev, a_prev2
 
 
@@ -300,6 +345,87 @@ class SpeedBonusWrapper(gym.Wrapper):
         if fv > 0.0:
             reward = reward + self.k * fv
         return obs, reward, terminated, truncated, info
+
+
+class SpeedTrackRewardWrapper(gym.Wrapper):
+    """非终止步奖励替换为 weight*center*track,终止步原样保留内层奖励。"""
+
+    def __init__(self, env, weight=1.0, max_cte=2.5):
+        super().__init__(env)
+        self.weight = float(weight)
+        self.max_cte = float(max_cte)
+
+    def step(self, action):
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        if not terminated and not truncated:
+            target = info.get("speed_target")
+            if target is None:
+                raise RuntimeError("speed-track reward requires info['speed_target']")
+            target = float(target)
+            cte = float(info.get("cte", 0.0) or 0.0)
+            fv = float(info.get("forward_vel", 0.0) or 0.0)
+            center = max(0.0, 1.0 - abs(cte) / self.max_cte)
+            track = max(0.0, 1.0 - abs(fv - target) / target)
+            reward = self.weight * center * track
+        return obs, reward, terminated, truncated, info
+
+
+class TargetTrackCallback(BaseCallback):
+    """SPEEDCMD 每 50k 环境步窗口统计目标速度跟踪与低速停车比例。"""
+
+    LOW_SPEED_EPS = 0.2
+
+    def __init__(self, interval=50000):
+        super().__init__()
+        self.interval = interval
+        self._reset_window()
+
+    def _reset_window(self):
+        self._fv_sum, self._tgt_sum, self._mae_sum = 0.0, 0.0, 0.0
+        self._fv_n = 0
+        self._low_n = 0
+        self._eps, self._crash = 0, 0
+        self._ep_lens, self._ep_rews = [], []
+        self._next_report = self.interval
+
+    def _on_step(self) -> bool:
+        for info in self.locals.get("infos", []):
+            fv = info.get("forward_vel")
+            tgt = info.get("speed_target")
+            if fv is not None and tgt is not None:
+                fv_f, tgt_f = float(fv), float(tgt)
+                self._fv_sum += fv_f
+                self._tgt_sum += tgt_f
+                self._mae_sum += abs(fv_f - tgt_f)
+                self._fv_n += 1
+                if abs(fv_f) < self.LOW_SPEED_EPS:
+                    self._low_n += 1
+            ep = info.get("episode")
+            if ep is not None:
+                self._eps += 1
+                self._ep_lens.append(float(ep.get("l", 0)))
+                self._ep_rews.append(float(ep.get("r", 0)))
+                if not info.get("TimeLimit.truncated", False):
+                    self._crash += 1
+        if self.num_timesteps >= self._next_report:
+            ms = self._fv_sum / max(1, self._fv_n)
+            mt = self._tgt_sum / max(1, self._fv_n)
+            mae = self._mae_sum / max(1, self._fv_n)
+            low = self._low_n / max(1, self._fv_n)
+            cr = self._crash / max(1, self._eps)
+            ml = float(np.mean(self._ep_lens)) if self._ep_lens else 0.0
+            mr = float(np.mean(self._ep_rews)) if self._ep_rews else 0.0
+            print("[SPEEDCMD] step=%d mean_speed=%.4f target=%.4f MAE=%.4f lowspeed_frac=%.4f "
+                  "eps=%d crash_rate=%.4f ep_len=%.1f ep_rew=%.2f"
+                  % (self.num_timesteps, ms, mt, mae, low, self._eps, cr, ml, mr), flush=True)
+            for key, val in (("mean_speed", ms), ("target", mt), ("MAE", mae),
+                             ("lowspeed_frac", low), ("crash_rate", cr),
+                             ("ep_len", ml), ("ep_rew", mr)):
+                self.logger.record("speedcmd/" + key, val)
+            n = self.interval
+            self._reset_window()
+            self._next_report = self.num_timesteps - (self.num_timesteps % self.interval) + n
+        return True
 
 
 class SpeedTrackCallback(BaseCallback):
@@ -610,6 +736,10 @@ def _close_vec_env(env):
 
 def main():
     args = parse_args()
+    try:
+        validate_speed_args(args)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
     spawn_cfg = {"node_min": args.spawn_node_min, "node_max": args.spawn_node_max,
                  "lateral_offset": args.spawn_lateral, "heading_noise": args.spawn_heading} if args.spawn else None
     save_path = args.save or ("outputs/rl_%s.zip" % args.algo)
@@ -628,6 +758,10 @@ def main():
         print("  port %d -> %s" % (args.port_base + rank, "train[%d]" % rank if rank < args.envs else "eval"))
     print("[rl_train] algo=%s sync_mode=%s state_obs=%s img_enc=%s spawn=%s resume=%s seed=%d"
           % (args.algo, args.sync_mode, args.state_obs, img_enc, spawn_cfg, args.resume, args.seed))
+    print("[rl_train] speedcmd: enable_brake=%s speed_target=%s speed_targets=%s "
+          "speed_track_reward=%s speed_track_weight=%.3f obs_inflight=%s action_delay=%d action_jitter=%d"
+          % (args.enable_brake, args.speed_target, args.speed_targets, args.speed_track_reward,
+             args.speed_track_weight, args.obs_inflight, args.action_delay, args.action_jitter))
 
     envs = SubprocVecEnv([make_env(rank, args, spawn_cfg, headless, img_enc,
                                    time_limit=args.train_time_limit) for rank in range(args.envs)])
@@ -713,6 +847,10 @@ def main():
         callbacks.append(SpeedTrackCallback(interval=50000, bonus_k=args.speed_bonus))
         print("[rl_train] FASTSAFE speed bonus k=%.2f,每 %d 步打印 (mean_speed, crash) 轨迹"
               % (args.speed_bonus, 50000))
+    if args.speed_track_reward:
+        callbacks.append(TargetTrackCallback(interval=50000))
+        print("[rl_train] SPEEDCMD target track reward weight=%.2f,每 50000 步打印跟踪指标"
+              % args.speed_track_weight)
     if args.eval_envs > 0:
         # 评测环境限时 2000 步(100s 仿真):600 步上限会被饱和型策略打满无法区分,
         # 且 evaluate_policy 无步数预算必须有上限兜底

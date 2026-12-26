@@ -1,7 +1,20 @@
 # DonkeySim C++ 推理客户端(macOS arm64)
 
 量化异步控制协议(TcpCarHandler `ctl_step_ms` 相位协议)的 C++ 推理客户端。
-控制环:收遥测(阻塞等下一帧)→ 构造 8 维 obs → ONNX Runtime 推理 → 发 control。
+控制环:收遥测(阻塞等下一帧)→ 构造 8/9/12/13 维 obs → ONNX Runtime 推理 → 发 control(2 或 3 维,3 维含 brake)。
+
+可选观测段顺序固定为 `[base8, target/10(目标模型自动开启), inflight4(若模型为 12/13 维)]`;
+inflight 始终只含 steer/throttle。gate2 对带目标模型逐行读取 jsonl 的非 null `speed_target`
+覆盖当前目标后再构造 obs(支持固定 1.0/1.8 及逐行变目标回放);无目标模型忽略该字段。
+
+gate4 输出单行 `GATE4_JSON`(全 episode 成功率/撞车率/停车率、mean_speed_all/mean_speed_valid、
+真实累加 laps 与逐局明细),`--speed-target` 默认 1.5,并附 `model`、`has_speed_target`、
+`speed_metric="speed_magnitude"`;无目标模型的 `speed_target` 与 `gate_pass` 均为 null。
+`gate_pass` 只在模型本身有目标维度且目标精确等于 1.5 时按终验三项阈值计算为 true/false,
+其余目标(如 1.8 拉伸)或无目标模型一律输出 `gate_pass=null`,gate4 保持测量工具语义:
+不因 `gate_pass` 为 false/null 而改退出码(测量完成仍 return 0,参数/连接错误除外);终验裁决
+必须解析原始字段(`success_all/crash_all/mean_speed_all` 等),
+不能只看 `gate_pass` 或退出码。模型 sha256 由外层终验命令归档。
 
 ## 构建
 

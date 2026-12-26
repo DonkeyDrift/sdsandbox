@@ -1,6 +1,6 @@
 // 状态观测构造:逐字段镜像 GymDonkeyCar fork 的
 // gym_donkeycar/envs/donkey_sim.py —— on_telemetry 的字段更新顺序、
-// observe() 的 8 维向量、calc_reward、determine_episode_over。
+// observe() 的 base8(+target/10)(+inflight4) 向量、calc_reward、determine_episode_over。
 // 关键陷阱:on_telemetry 里 forward_vel 用【上一帧】的 roll/pitch/yaw 和 vel
 // 计算(先算 forward_vel 再更新 vel/姿态),C++ 必须同样顺序,否则 obs 逐点不合。
 #pragma once
@@ -37,7 +37,10 @@ struct ObsState {
     // rl_eval 参数
     double max_cte = 2.5;
     double stuck_thresh = 2.5;
-    // INFLIGHT: 在飞指令入观测(8→12 维)。默认关。
+    // 目标速度:非空时在 base8 后、inflight 前插入 target/10。
+    bool has_speed_target = false;
+    double speed_target = 1.5;
+    // INFLIGHT: 在飞指令入观测。默认关。
     bool obs_inflight = false;
     float inflight[4] = {0.f, 0.f, 0.f, 0.f};  // [a_{k-1}.steer, a_{k-1}.thr, a_{k-2}.steer, a_{k-2}.thr]
 
@@ -141,6 +144,9 @@ struct ObsState {
                                                     std::max(total_nodes, 1)),
                                 0.0f,
                                 0.0f};
+        if (has_speed_target) {
+            v.push_back(static_cast<float>(speed_target / 10.0));
+        }
         if (obs_inflight) {
             v.push_back(inflight[0]);
             v.push_back(inflight[1]);
@@ -186,7 +192,7 @@ struct ObsState {
         frame_id = 0;
         active_node = 0;
         total_nodes = 1;
-        // INFLIGHT: 新局清零在飞历史
+        // INFLIGHT: 新局清零在飞历史;目标速度参数跨局保持
         inflight[0] = inflight[1] = inflight[2] = inflight[3] = 0.0f;
     }
 };

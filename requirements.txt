@@ -6,4 +6,4 @@ gym
 gymnasium
 stable-baselines3
 tensorboard
--e git+https://github.com/tawnkramer/gym-donkeycar.git#egg=gym_donkeycar
+-e git+https://github.com/DonkeyDrift/gym-donkeycar.git@e87f1023c3e1c2a0593a018cf76e2ff778b40fdc#egg=gym_donkeycar
