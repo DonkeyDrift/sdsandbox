@@ -2328,3 +2328,20 @@ B 四个 50k 原始行：
 - 机器可读总汇总：`outputs/speedguard_eval/summary.json`（另有 `formal_summary.json`、`heldout_summary.json`、`formal_status.json` 及各批 `*_summary.json` 与完整 `GATE4_JSON` 原始日志，全部在 `outputs/speedguard_eval/`）。
 - **清理状态**：`lsof -tiTCP:9732 -sTCP:LISTEN` 为空，`ps` 无残留 `donkey_sim/dkcpp/rl_eval/caffeinate` 或驱动进程；9091 全程未触碰（结束时亦无监听）；未 commit/push。
 - **结论**：SPEEDGUARD 达到目标（正式 75 局 success 98.67% / crash 1.33% / mean_speed 1.5206，新种子 100 局 success 99.00% / crash 1.00% / mean_speed 1.5232），公式与权重零改动。**可进入低速回归**（`speed_target=1.0` A 无守卫 SPEEDGOV 对照 vs B 加 `--cte-guard`，判据沿用 crash 增幅与 hit/flipped/stuck/速度带）；低速回归不在本轮范围内，尚未执行。
+
+### [SPEEDGUARD] 低速回归（speed_target=1.0，A 不开 CTE 守卫对照 vs B 开 CTE 守卫，双域合并各 75 局）——PASS（2026-12-27）
+
+- **设置**：模型 `outputs/rl_export/speedcmd_brake.onnx`，C++ `build_cpp/dkcpp`（含 `--cte-guard`），两组均带 `--speed-governor --speed-target 1.0 --gov-kp 1.0 --gov-ki 0.5 --gov-dt 0.02 --obs-inflight --ctl-step 20 --max-steps 2500`；A 不加 `--cte-guard`，B 加 `--cte-guard`。9732 有窗 sim 串行、每批全新实例，全程 `nohup caffeinate -dimsu` 驱动防睡眠（21:00–23:09 无新睡眠事件、0 次看门狗重跑）。四批 `gate_pass` 字段均为预期的 `null`，统计全部取自原始 `GATE4_JSON`（逐批核验 `cte_guard` 为 false/true、`speed_target==1.0`）。
+- **日志**：`outputs/speedguard_eval/low_off_1.0_8100x50.log`、`low_off_1.0_8200x25.log`、`low_on_1.0_8100x50.log`、`low_on_1.0_8200x25.log`；结构化汇总 `outputs/speedguard_eval/lowspeed_summary.json`（与 `lowspeed_status.json` verdict=`REGRESSION_PASS`）。
+
+| 臂/批次 | n | success n (rate) [Wilson95] | crash n (rate) [Wilson95] | parked | mean_speed_all [min, max] | laps | 终止类型 |
+|---|---|---|---|---|---|---|---|
+| A_off 8100×50 | 50 | 50 (1.0000) [0.9287, 1.0] | 0 (0.0) [0.0, 0.0713] | 0 | 1.01490 [1.0011, 1.0276] | 42 | 全 max_steps（0 终止） |
+| A_off 8200×25 | 25 | 25 (1.0000) [0.8668, 1.0] | 0 (0.0) [0.0, 0.1332] | 0 | 1.01540 [—] | 19 | 全 max_steps（0 终止） |
+| **A_off 合并** | **75** | **75 (1.0000) [0.9513, 1.0]** | **0 (0.0) [0.0, 0.0487]** | **0** | **1.015071** [1.0011, 1.0277] | **61** | **0 hit / 0 flipped / 0 stuck / 0 CTE / 0 dq** |
+| B_on 8100×50 | 50 | 50 (1.0000) [0.9287, 1.0] | 0 (0.0) [0.0, 0.0713] | 0 | 1.01490 [1.0009, 1.0268] | 42 | 全 max_steps（0 终止） |
+| B_on 8200×25 | 25 | 25 (1.0000) [0.8668, 1.0] | 0 (0.0) [0.0, 0.1332] | 0 | 1.01539 [—] | 19 | 全 max_steps（0 终止） |
+| **B_on 合并** | **75** | **75 (1.0000) [0.9513, 1.0]** | **0 (0.0) [0.0, 0.0487]** | **0** | **1.015066** [1.0009, 1.0268] | **61** | **0 hit / 0 flipped / 0 stuck / 0 CTE / 0 dq** |
+
+- **回归判据核验**：B 合并 `crash_all` 相对 A 增幅 **0.00pp**（0/75 vs 0/75，要求 ≤5pp → PASS）；A、B 的 `hit/flipped/stuck`（及 cte/dq/missed_ckpt/aborted）计数均为 **0**，无任何新型失效（`novel_hit_flipped_stuck_repeated=[]`）；`success` 均 75/75；`parked` 两臂均 0（目标 1.0 下 `mean_speed` 稳定在 1.0009–1.0277，高于 1.0 参考线附近仅作参考）；`laps` 两臂均 **61**；合并 `mean_speed_all` 差 `-0.0000051` m/s。低速段 CTE 很少超过 1.2m 阈值，B 的守卫几乎不触发，与 A 轨迹基本重合。
+- **清理与纪律**：结束时 9732 无 LISTEN、`ps` 无残留 `donkey_sim/dkcpp/caffeinate` 或驱动进程；9091 未触碰；未 commit/push，未改公式/模型/`TcpCarHandler.cs`。**SPEEDGUARD 高速验收（正式 98.67%、新种子 99%）与低速回归全部通过。**

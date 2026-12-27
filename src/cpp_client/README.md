@@ -271,3 +271,9 @@ python3 src/rl_eval.py --model outputs/rl_speedcmd_brake.zip --port <port> \
   --enable-brake --speed-target 1.5 --speed-governor --cte-guard \
   --record outputs/rec_speedguard_python_8100 --json
 ```
+
+低速回归(`speed_target=1.0`,A 关 `--cte-guard` 对照 vs B 开 `--cte-guard`,双域合并各 75 局)**PASS**:
+两臂均 **success 75/75(100%)**、`crash_all=0/75`(增幅 0pp)、`parked=0`、`laps=61`,合并 `mean_speed_all`
+约 **1.015**(A 1.015071 / B 1.015066,差 -0.000005 m/s);两臂 `hit/flipped/stuck` 及横向越界/dq 终止全 0,
+无新型失效。低速段 |cte| 很少超过 1.2m 阈值,守卫几乎不触发,与对照轨迹基本重合。本轮低速 C++ 二进制
+已包含 staged `forward_vel` 语义(与当前 gate2/遥测对齐逻辑一致)。
