@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="DonkeySim 强化学习、混合控制器与部署优化的交互式证据驾驶舱">
+  <title>驴车强化学习优化报告 · 证据驾驶舱</title>
+  <link rel="stylesheet" href="./src/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <header class="topbar" id="top">
+    <div class="topbar__inner">
+      <a class="brand" href="#overview" data-route="overview" aria-label="返回报告总览">
+        <span class="brand__mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32"><path d="M4 20.5 16 5l12 15.5M8 19v8h16v-8M11 27v-7h10v7"/></svg>
+        </span>
+        <span><strong>DonkeySim</strong><small>RL OPTIMIZATION EVIDENCE</small></span>
+      </a>
+      <nav class="topnav" aria-label="报告章节">
+        <button type="button" class="navbtn is-active" data-route="overview">总览</button>
+        <button type="button" class="navbtn" data-route="experiments">实验对比</button>
+        <button type="button" class="navbtn" data-route="timeline">迭代路线</button>
+        <button type="button" class="navbtn" data-route="evidence">证据索引</button>
+      </nav>
+      <div class="topbar__actions">
+        <button type="button" class="iconbtn" id="theme-toggle" aria-label="切换深色主题" title="切换深色主题">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 15.2A8.5 8.5 0 0 1 8.8 4a8.5 8.5 0 1 0 11.2 11.2Z"/></svg>
+          <span>主题</span>
+        </button>
+        <button type="button" class="iconbtn" id="print-report" aria-label="打印报告" title="打印报告">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 9V3h10v6M7 17H4V9h16v8h-3M7 14h10v7H7zM9 18h6"/></svg>
+          <span>打印</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="route is-active" id="overview" aria-labelledby="overview-title">
+      <div class="hero">
+        <div class="hero__copy">
+          <p class="eyebrow">FINAL VALIDATION · 2026-12-28</p>
+          <h1 id="overview-title">从单一 RL 模型，到可验证的<br><span>混合驾驶系统</span></h1>
+          <p class="hero__lead">RL 负责连续转向，PI 负责纵向速度，CTE 守卫负责风险减速。正式域、未见种子域、低速回归与后台部署链路全部通过。</p>
+          <div class="hero__actions">
+            <button type="button" class="primary" data-route="experiments">查看实验对比 <span aria-hidden="true">→</span></button>
+            <a class="secondary" href="../outputs/rl_optimization_report.md" download>下载 Markdown 报告</a>
+          </div>
+          <dl class="hero__meta">
+            <div><dt>当前架构</dt><dd>RL steer + PI + CTE guard</dd></div>
+            <div><dt>部署协议</dt><dd>C++ · ONNX · 20ms</dd></div>
+            <div><dt>代码状态</dt><dd>双仓已提交推送</dd></div>
+          </dl>
+        </div>
+        <aside class="hero__panel" aria-label="最终正式验收摘要">
+          <div class="panel__topline"><span>SPEEDGUARD</span><span class="status status--pass">全部通过</span></div>
+          <div class="hero-score">
+            <strong>98.67<span>%</span></strong>
+            <span>正式域成功率 · 74 / 75 局</span>
+          </div>
+          <div class="score-grid">
+            <div><span>新种子成功率</span><strong>99.0%</strong></div>
+            <div><span>正式 crash</span><strong>1.33%</strong></div>
+            <div><span>平均速度</span><strong>1.5206<small> m/s</small></strong></div>
+            <div><span>低速 crash</span><strong>0 / 75</strong></div>
+          </div>
+          <div class="hero__note"><span class="pulse" aria-hidden="true"></span>正式 87 圈 · 新种子 115 圈 · C++ p95 = 0.118ms</div>
+        </aside>
+      </div>
+
+      <section class="section" aria-labelledby="kpi-title">
+        <div class="section__heading">
+          <div><p class="eyebrow">01 / FINAL STATE</p><h2 id="kpi-title">最终交付指标</h2></div>
+          <p>成绩按正式域、新种子、低速与工程四类口径分别呈现，不做跨口径排名。</p>
+        </div>
+        <div class="kpi-grid">
+          <article class="kpi-card"><span class="kpi-card__label">正式域成功率</span><strong>98.67%</strong><p>74 / 75 局成功，crash 1 局</p><footer>目标 ≥95%</footer></article>
+          <article class="kpi-card"><span class="kpi-card__label">新种子成功率</span><strong>99.0%</strong><p>99 / 100 局成功，crash 1 局</p><footer>目标 ≥95%</footer></article>
+          <article class="kpi-card"><span class="kpi-card__label">平均速度</span><strong>1.5206</strong><p>目标区间 1.45–1.60 m/s</p><footer>正式均值，未牺牲速度</footer></article>
+          <article class="kpi-card"><span class="kpi-card__label">C++ 处理环 p95</span><strong>0.118<small> ms</small></strong><p>3001 帧，超界率 0%</p><footer>60 秒性能门通过</footer></article>
+        </div>
+      </section>
+
+      <section class="section section--split" aria-labelledby="architecture-title">
+        <div class="section__heading"><div><p class="eyebrow">02 / ARCHITECTURE</p><h2 id="architecture-title">为什么这套方案有效</h2></div></div>
+        <div class="architecture">
+          <div class="flow" role="img" aria-label="RL转向、PI纵向控制与CTE风险守卫的控制流程">
+            <div class="flow__node flow__node--rl"><span>RL POLICY</span><strong>转向 steer</strong><small>连续动作与动态修正</small></div>
+            <div class="flow__arrow" aria-hidden="true">→</div>
+            <div class="flow__node"><span>PI GOVERNOR</span><strong>油门 / 刹车</strong><small>kp=1.0 · ki=0.5 · dt=0.02</small></div>
+            <div class="flow__arrow" aria-hidden="true">→</div>
+            <div class="flow__node flow__node--guard"><span>CTE GUARD</span><strong>风险减速</strong><small>|cte|>1.2 时降低目标速度</small></div>
+          </div>
+          <div class="formula">
+            <span>有效目标速度</span>
+            <code>min(base, max(0.8, base − 0.6 × max(0, |cte| − 1.2)))</code>
+            <p>不是继续堆 PPO 步数，也不是调罚。把可解释的速度与安全约束交给确定性代码，把连续控制留给 RL。</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" aria-labelledby="principles-title">
+        <div class="section__heading"><div><p class="eyebrow">03 / PRINCIPLES</p><h2 id="principles-title">实验方法论沉淀</h2></div></div>
+        <div class="principles">
+          <article><span>01</span><h3>先探针，后长训</h3><p>单元测试、物理探针、ONNX、Python/C++ 回放和协议 smoke 未通过，不进入长训。</p></article>
+          <article><span>02</span><h3>同预算归因</h3><p>主臂与对照臂同种子域、同预算、同协议。resume 谱系问题必须有从头重训对照。</p></article>
+          <article><span>03</span><h3>诚实验收</h3><p>全 episode 与 valid-only 并列，进展门、帧差和蒙太奇共同排除停车伪存活。</p></article>
+          <article><span>04</span><h3>负面结果入档</h3><p>失败分支不删，STEERGOV 不晋级。失败证据也是下一轮设计的边界。</p></article>
+        </div>
+      </section>
+    </section>
+
+    <section class="route" id="experiments" aria-labelledby="experiments-title" hidden>
+      <div class="page-heading">
+        <p class="eyebrow">EXPERIMENT MATRIX</p>
+        <h1 id="experiments-title">实验对比</h1>
+        <p>切换指标、筛选批次并点击任意实验，查看结果与原始证据。</p>
+      </div>
+      <div class="toolbar" aria-label="实验筛选与指标选择">
+        <div class="segmented" role="group" aria-label="实验类别">
+          <button type="button" class="is-active" data-category="all">全部</button>
+          <button type="button" data-category="state">状态量</button>
+          <button type="button" data-category="controller">控制器</button>
+          <button type="button" data-category="vision">视觉</button>
+          <button type="button" data-category="engineering">工程</button>
+        </div>
+        <label class="select-label">图表指标
+          <select id="metric-select">
+            <option value="success">成功率 (%)</option>
+            <option value="crash">crash 率 (%)</option>
+            <option value="speed">平均速度 (m/s)</option>
+            <option value="laps">完圈数</option>
+          </select>
+        </label>
+      </div>
+      <div class="experiment-layout">
+        <div>
+          <div class="chart" id="experiment-chart" aria-label="实验指标柱状图"></div>
+          <div class="table-tools">
+            <label class="search"><span class="sr-only">搜索实验</span><input id="experiment-search" type="search" placeholder="搜索实验或结论…" autocomplete="off"></label>
+            <span id="result-count"></span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>实验</th><th>类别</th><th>成功率</th><th>crash</th><th>速度</th><th>圈数</th></tr></thead>
+              <tbody id="experiment-rows"></tbody>
+            </table>
+          </div>
+        </div>
+        <aside class="detail-panel" id="experiment-detail" aria-live="polite"></aside>
+      </div>
+    </section>
+
+    <section class="route" id="timeline" aria-labelledby="timeline-title" hidden>
+      <div class="page-heading">
+        <p class="eyebrow">ITERATION HISTORY</p>
+        <h1 id="timeline-title">迭代路线</h1>
+        <p>从协议基建到混合控制器：每一步都保留成功、失败与证伪记录。</p>
+      </div>
+      <div class="timeline" id="timeline-list"></div>
+    </section>
+
+    <section class="route" id="evidence" aria-labelledby="evidence-title" hidden>
+      <div class="page-heading">
+        <p class="eyebrow">AUDIT TRAIL</p>
+        <h1 id="evidence-title">证据索引</h1>
+        <p>每个关键结论都能回溯到模型、原始日志、协议测试或源码提交。</p>
+      </div>
+      <div class="evidence-grid" id="evidence-grid"></div>
+      <section class="commit-section">
+        <h2>近期代码提交</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>提交</th><th>内容</th><th>验证</th></tr></thead>
+            <tbody id="commit-rows"></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>DonkeySim · 证据驱动优化</span>
+    <a href="#top">回到顶部 ↑</a>
+  </footer>
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>
