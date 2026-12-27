@@ -228,3 +228,46 @@ python3 src/rl_eval.py --model outputs/rl_speedcmd_brake.zip --port 9732 \
 口径说明:A 有 1 局(seed 8103)满步实驾但 `mean_speed=0.996959` 略低于 C++ `parked` 阈值 1.0 而被标 parked
 (`lowspeed_frac=0.002`),故 `success`(A 74/75、B 75/75)在 target=1.0 不作低速硬判,判据看 crash 与
 hit/flipped/stuck 实测分布。
+
+## SPEEDGUARD CTE 风险减速守卫(SPEEDGOV 之上,仅 gate4,默认关)
+
+背景:SPEEDGOV(模型出 steer + `speedcmd_brake` 配合 PI 纵向接管)已接近目标——新种子 100 局
+**success 94% / crash 6%**,复跑 75 局 **success 98.67%**,`mean_speed` 约 **1.523**,且失败 **100% 是 cte 越界**。
+SPEEDGUARD 在 SPEEDGOV 上叠加一个**确定性的 CTE 风险减速守卫**,目标是压掉横向越界残余失败,同时把速度维持在区间内。
+**本轮目标是守卫标定与实车验收,不是训练新模型**(STEERGOV 新 1D 训练路线已放弃)。
+
+- **固定公式(常量冻结,不许调参)**:
+  `effective_target = min(base_target, max(0.8, base_target - 0.6 * max(0, |cte| - 1.2)))`。
+  其中 `base_target` 为配置的 `--speed-target`(1.5 时:|cte|≤1.2 不减速、1.5 减 0.18 到 1.32、2.0 减 0.48 到 1.02、≥2.5 截断到下限 0.8);
+  PI 的 `target` 配置本身不变,仅当步误差改用 `err = effective_target - forward_vel`,积分仍 clamp `[-2,2]`、每局 `reset` 只清积分不改配置。
+  `cte_guard=False` 时严格保持旧行为(逐位一致)。
+- **C++ 开关 `--cte-guard`**:只对 **gate4** 生效,且**必须同时配 `--speed-governor`**;缺 `--speed-governor` 或用于 gate1/2/3/5
+  会在启动连接前直接报错退出(return 1)。日志(启动行、逐局行、汇总行)与 `GATE4_JSON` 记录 `cte_guard` 及实际 effective target:
+  逐局 `mean_effective_target` / `min_effective_target`,汇总 `mean_effective_target_all`;`gate_pass` 字段口径不变,验收读原始三项指标。
+- **Python 共享实现**: `src/speed_governor.py` 的 `SpeedGovernor(..., cte_guard=False)` 与 `update(..., cte=None)`
+  (`cte_guard=True` 而 `cte=None` 时按 0 处理不减速);`src/rl_eval.py --cte-guard` 复用该类,需配 `--speed-governor --speed-target <v> --enable-brake`,
+  在 `summary.config.cte_guard`、启动日志与录帧 meta 中记录。
+- **验收口径**: `success_all >= 0.95`、`crash_all <= 0.05`、`mean_speed_all` 在 **[1.45, 1.60]** 内。
+
+运行前确认端口空闲(勿与其他在跑验收如 STEERGOV B 争用同一 sim/端口;每批建议全新有窗 sim 实例,按下文 `<port>` 替换):
+
+```bash
+# 标定域 8000(公式固定,此处仅验证守卫生效与速度区间,不调公式常量)
+build_cpp/dkcpp gate4 --port <port> --ctl-step 20 --onnx outputs/rl_export/speedcmd_brake.onnx \
+  --speed-governor --cte-guard --speed-target 1.5 --obs-inflight \
+  --seed-base 8000 --episodes 5 --max-steps 2500
+
+# 正式验收:8100x50 与 8200x25(各自新 sim 实例串行执行,判据见上方验收口径)
+build_cpp/dkcpp gate4 --port <port> --ctl-step 20 --onnx outputs/rl_export/speedcmd_brake.onnx \
+  --speed-governor --cte-guard --speed-target 1.5 --obs-inflight \
+  --seed-base 8100 --episodes 50 --max-steps 2500
+build_cpp/dkcpp gate4 --port <port> --ctl-step 20 --onnx outputs/rl_export/speedcmd_brake.onnx \
+  --speed-governor --cte-guard --speed-target 1.5 --obs-inflight \
+  --seed-base 8200 --episodes 25 --max-steps 2500
+
+# Python 伴随录帧(独立 sim 实例,仅作画面复核,不改 C++ 门判定)
+python3 src/rl_eval.py --model outputs/rl_speedcmd_brake.zip --port <port> \
+  --episodes 2 --max-steps 2500 --seed-base 8100 --ctl-step 20 --obs-inflight \
+  --enable-brake --speed-target 1.5 --speed-governor --cte-guard \
+  --record outputs/rec_speedguard_python_8100 --json
+```

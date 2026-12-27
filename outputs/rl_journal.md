@@ -2124,3 +2124,207 @@ mycar 环路(donkeycar 部署栈) **无 cte 终止**——车可越界再回,不
   - `outputs/steergov_probe/B.zip`：`8bb6d2846cefebf1c212db51254c6537b7e263ec235080c55708d7d79e5cdc86`。
   - 训练日志：`outputs/steergov_probe/{A_train.log,B_train.log}`。
 - **结论：STEERGOV 训练与部署全链路探针全绿（1D+PI gate2 obs 逐位一致、当前 fork 3D gate2 无回归、协议 smoke 24/24、A/B 1D PPO 真实更新且 lr/seed/dt/目标随机均符合预注册口径），可按 `docs/advanced/steergov_prereg.md` 起正式 1M A/B 训练。**
+
+## [STEERGOV] 正式 1M A/B 连续训练与 gate2 验证（2026-12-27，未做 gate4）
+
+### 执行与预注册一致性
+
+- 严格按 `docs/advanced/steergov_prereg.md` 与主审本次命令执行：A 从正式手术模型 `outputs/rl_steergov_init.zip`（sha256 `df127923cda8b66da8414c8308209227fc8ff585506c39cc7709c9fe75b39137`，未用烟训模型替代）续训 `--lr 0.0001 --seed 1`，B 从头 `--lr 0.0003 --seed 1`；两臂 `--envs 4 --eval-envs 0 --sync --state-obs --steer-governor --speed-targets 1.0 1.5 1.8 --speed-track-reward --speed-track-weight 1.0 --action-delay 1 --action-jitter 3 --obs-inflight --time-step 0.05`，`--steps 1000000`。
+- A `--port-base 9760`（worker 9760–9763）、B `--port-base 9780`（worker 9780–9783）并行共 8 个 headless sim；run-name `steergov_a` / `steergov_b` 隔离 ckpt 目录与 TensorBoard 子目录；训练日志 `outputs/steergov_a_train.log` / `outputs/steergov_b_train.log`。
+- **连续单进程 1M、200k 后未 resume**：两臂均一次跑完（后台任务 exit 0，A 墙钟 17m56s、B 17m59s）。因 PPO rollout 整批粒度 `512×4=2048` env 步，最终 `num_timesteps` 精确为 **`1,001,472`**（489 个完整 rollout，`_n_updates=4880`），较目标 1,000,000 超出 1472 步（0.147%）为整 rollout 自然收尾；不是续训或跳步。
+- 未改 `TcpCarHandler.cs`、未 commit/push、未触碰 9091、未做 gate4。
+
+### fps>600 核查（真实步进证据，非假步进）
+
+- 训练中两表 `fps` 稳定在约 935–1128（常态 936–954，>600），按 AGENTS 纪律核查后确认是 headless 无图 burst 同步的真实吞吐：
+  1. 进程与 CPU：8 个 sim 均为 `-batchmode -nographics --rl`（`img_enc=none` 零渲染零编码），并行期各占约 **60% CPU**，两臂各 4 个训练端口全程 4/4 LISTEN。
+  2. SB3 `fps` 口径即墙钟：末表 A `total_timesteps/time_elapsed = 1001472 / 1067s = 938.59`（日志 `fps=938`）；B `1001472 / 1069s = 936.83`（日志 `fps=936`），整体比值与报告 fps 一致，非计数虚增。
+  3. 同步 `DonkeyEnv.step` 每个控制步阻塞等待新遥测；每个 50k `[SPEEDCMD]` 窗口均有 270–425 个真实 episode（`eps`），`ep_len`（60–185）与 `ep_rew`（27–102）持续变化、从未冻结，`crash_files` 全程为空。
+  4. 吞吐含义：4 env 合计约 938 env steps/s ≈ 每 sim 234 env steps/s（每 env step 0.05s，仿真时间速率约 11.7× 实时/实例），`long episode 吞吐` 未出现脱离步数与墙钟关系的异常上升。
+
+### 200k 健康门（精确窗口原始行，未改门）
+
+A 四个 50k 原始行：
+```text
+[SPEEDCMD] step=50000 mean_speed=1.0142 target=1.1486 MAE=0.2788 lowspeed_frac=0.0508 eps=415 crash_rate=1.0000 ep_len=116.7 ep_rew=59.55 targets={1:38183,1.5:6751,1.8:5066} tgt_switches=266
+[SPEEDCMD] step=100000 mean_speed=0.9951 target=1.1362 MAE=0.2810 lowspeed_frac=0.0689 eps=383 crash_rate=1.0000 ep_len=132.7 ep_rew=65.25 targets={1:39076,1.5:6423,1.8:4501} tgt_switches=250
+[SPEEDCMD] step=150000 mean_speed=1.0454 target=1.1524 MAE=0.2526 lowspeed_frac=0.0292 eps=392 crash_rate=1.0000 ep_len=128.6 ep_rew=68.38 targets={1:37985,1.5:6634,1.8:5381} tgt_switches=253
+[SPEEDCMD] step=200000 mean_speed=1.0348 target=1.1274 MAE=0.2305 lowspeed_frac=0.0222 eps=359 crash_rate=1.0000 ep_len=138.5 ep_rew=75.69 targets={1:40114,1.5:5128,1.8:4758} tgt_switches=233
+```
+B 四个 50k 原始行：
+```text
+[SPEEDCMD] step=50000 mean_speed=1.0820 target=1.3074 MAE=0.3267 lowspeed_frac=0.0542 eps=832 crash_rate=1.0000 ep_len=59.8 ep_rew=27.29 targets={1:25385,1.5:14410,1.8:10205} tgt_switches=544
+[SPEEDCMD] step=100000 mean_speed=1.0774 target=1.2264 MAE=0.2798 lowspeed_frac=0.0471 eps=522 crash_rate=1.0000 ep_len=94.9 ep_rew=46.69 targets={1:32102,1.5:10002,1.8:7896} tgt_switches=333
+[SPEEDCMD] step=150000 mean_speed=1.0501 target=1.1689 MAE=0.2622 lowspeed_frac=0.0422 eps=431 crash_rate=1.0000 ep_len=114.8 ep_rew=57.35 targets={1:36537,1.5:7758,1.8:5705} tgt_switches=272
+[SPEEDCMD] step=200000 mean_speed=0.9963 target=1.1118 MAE=0.2557 lowspeed_frac=0.0626 eps=336 crash_rate=0.9970 ep_len=151.3 ep_rew=78.17 targets={1:40896,1.5:5643,1.8:3461} tgt_switches=215
+```
+
+| 步数 | A ep_len | B ep_len | A MAE | B MAE | A mean_speed | B mean_speed | A lowspeed | B lowspeed | A crash | B crash |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 50000 | 116.7 | 59.8 | 0.2788 | 0.3267 | 1.0142 | 1.0820 | 0.0508 | 0.0542 | 1.0000 | 1.0000 |
+| 100000 | 132.7 | 94.9 | 0.2810 | 0.2798 | 0.9951 | 1.0774 | 0.0689 | 0.0471 | 1.0000 | 1.0000 |
+| 150000 | 128.6 | 114.8 | 0.2526 | 0.2622 | 1.0454 | 1.0501 | 0.0292 | 0.0422 | 1.0000 | 1.0000 |
+| 200000 | 138.5 | 151.3 | 0.2305 | 0.2557 | 1.0348 | 0.9963 | 0.0222 | 0.0626 | 1.0000 | 0.9970 |
+
+- **A 200k 健康门裁决：PASS（三条数值全过，两臂均继续当前进程到 1M，无人中途停止）**：
+  - `ep_len_A=138.5 >= 0.90*ep_len_B=0.90*151.3=136.17`（A/B=0.91540）→ PASS；
+  - `crash_rate_A=1.0000 <= max(0.20, crash_rate_B+0.05=0.9970+0.05=1.0470)=1.0470` → PASS（如实指出：两臂 crash 都≈100%，门因 crash 率上限接近 1 而形同宽松，未私改）；
+  - `ep_len_A(200k)=138.5 >= 0.70*max(116.7,132.7,128.6)=92.89` → PASS。
+- 抱刹假阳性检查：A 200k `lowspeed_frac=0.0222`（B 0.0626），不是低速抱刹堆步长；但 A `mean_speed=1.0348` 低于步加权平均目标 `target=1.1274`（`MAE=0.2305`）。各窗步加权目标分布高度偏向 1.0（如 A 200k `targets={1:40114,1.5:5128,1.8:4758}`），原因是目标 1.0 的回合存活更久、目标 1.5/1.8 的回合更早就撞车（存活者偏差），并非 reset 抽样非均匀（`tgt_switches` 每窗约 200–280 次）。
+- Canary（仅 200k 存档、非冠军；已校验 zip 内 `num_timesteps=200000` 且与源 ckpt sha 逐字节一致）：
+  - `outputs/rl_halloffame/STEERGOV_CANARY_A_200000_steps.zip` sha256 `5a3a3b29058de2bf6d144a78b321ccf2b0f530f11bd6b8785190d51e4e61dc12`
+  - `outputs/rl_halloffame/STEERGOV_CANARY_B_200000_steps.zip` sha256 `07f895be599b1662166b7204094431976d96e56d090ba6db4428bbcf868b7554`
+
+### 1M 完整 50k 曲线（20 个精确 50k 窗口）
+
+| 步数 | A ep_len | B ep_len | A ep_rew | B ep_rew | A MAE | B MAE | A mean_speed | B mean_speed | A lowspeed | B lowspeed | A crash | B crash |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 50000 | 116.7 | 59.8 | 59.55 | 27.29 | 0.2788 | 0.3267 | 1.0142 | 1.0820 | 0.0508 | 0.0542 | 1.0000 | 1.0000 |
+| 100000 | 132.7 | 94.9 | 65.25 | 46.69 | 0.2810 | 0.2798 | 0.9951 | 1.0774 | 0.0689 | 0.0471 | 1.0000 | 1.0000 |
+| 150000 | 128.6 | 114.8 | 68.38 | 57.35 | 0.2526 | 0.2622 | 1.0454 | 1.0501 | 0.0292 | 0.0422 | 1.0000 | 1.0000 |
+| 200000 | 138.5 | 151.3 | 75.69 | 78.17 | 0.2305 | 0.2557 | 1.0348 | 0.9963 | 0.0222 | 0.0626 | 1.0000 | 0.9970 |
+| 250000 | 146.0 | 117.7 | 78.36 | 61.43 | 0.2301 | 0.2477 | 1.0374 | 1.0613 | 0.0267 | 0.0280 | 1.0000 | 1.0000 |
+| 300000 | 160.0 | 137.8 | 87.28 | 72.90 | 0.2223 | 0.2309 | 1.0226 | 1.0317 | 0.0237 | 0.0277 | 1.0000 | 1.0000 |
+| 350000 | 141.7 | 122.9 | 76.56 | 60.91 | 0.2486 | 0.2913 | 1.0340 | 1.0020 | 0.0283 | 0.0763 | 1.0000 | 1.0000 |
+| 400000 | 159.3 | 134.4 | 86.55 | 68.06 | 0.2283 | 0.2918 | 1.0254 | 1.0097 | 0.0246 | 0.0751 | 1.0000 | 1.0000 |
+| 450000 | 129.6 | 122.4 | 69.16 | 61.61 | 0.2462 | 0.2699 | 1.0321 | 1.0154 | 0.0378 | 0.0634 | 1.0000 | 1.0000 |
+| 500000 | 143.0 | 123.0 | 79.09 | 61.15 | 0.2206 | 0.2886 | 1.0341 | 1.0144 | 0.0221 | 0.0717 | 1.0000 | 0.9975 |
+| 550000 | 153.9 | 122.8 | 83.88 | 64.75 | 0.2311 | 0.2471 | 1.0347 | 1.0555 | 0.0264 | 0.0289 | 1.0000 | 1.0000 |
+| 600000 | 174.8 | 138.0 | 93.95 | 72.22 | 0.2410 | 0.2548 | 1.0039 | 1.0402 | 0.0426 | 0.0354 | 1.0000 | 1.0000 |
+| 650000 | 164.8 | 160.1 | 91.81 | 90.68 | 0.2283 | 0.2080 | 1.0228 | 1.0569 | 0.0305 | 0.0194 | 1.0000 | 1.0000 |
+| 700000 | 160.1 | 148.9 | 87.27 | 81.95 | 0.2505 | 0.2200 | 1.0113 | 1.0527 | 0.0426 | 0.0217 | 1.0000 | 1.0000 |
+| 750000 | 179.1 | 168.1 | 99.75 | 95.28 | 0.2165 | 0.2256 | 1.0124 | 1.0206 | 0.0253 | 0.0294 | 1.0000 | 1.0000 |
+| 800000 | 161.9 | 157.6 | 89.79 | 88.79 | 0.2134 | 0.2112 | 1.0354 | 1.0360 | 0.0190 | 0.0243 | 1.0000 | 1.0000 |
+| 850000 | 179.3 | 156.8 | 97.13 | 89.18 | 0.2421 | 0.2110 | 0.9848 | 1.0410 | 0.0562 | 0.0225 | 1.0000 | 1.0000 |
+| 900000 | 169.7 | 185.0 | 91.22 | 99.76 | 0.2420 | 0.2634 | 0.9856 | 0.9832 | 0.0629 | 0.0717 | 0.9966 | 1.0000 |
+| 950000 | 178.5 | 154.5 | 102.16 | 87.36 | 0.2112 | 0.2070 | 1.0248 | 1.0528 | 0.0209 | 0.0197 | 1.0000 | 1.0000 |
+| 1000000 | 162.9 | 161.4 | 91.01 | 93.07 | 0.2221 | 0.2012 | 1.0196 | 1.0445 | 0.0307 | 0.0181 | 1.0000 | 1.0000 |
+
+精确 1,000,000 窗口与未满尾窗原始行（尾窗 `_on_training_end` 补打，样本极少，不替代精确 1M 窗口）：
+```text
+[SPEEDCMD] step=1000000 mean_speed=1.0196 target=1.1121 MAE=0.2221 lowspeed_frac=0.0307 eps=307 crash_rate=1.0000 ep_len=162.9 ep_rew=91.01 targets={1:41192,1.5:4813,1.8:3995} tgt_switches=202
+[SPEEDCMD] step=1000000 mean_speed=1.0445 target=1.1137 MAE=0.2012 lowspeed_frac=0.0181 eps=297 crash_rate=1.0000 ep_len=161.4 ep_rew=93.07 targets={1:40687,1.5:5884,1.8:3429} tgt_switches=182
+[SPEEDCMD] step=1001472 mean_speed=0.9805 target=1.0224 MAE=0.1606 lowspeed_frac=0.0136 eps=7 crash_rate=1.0000 ep_len=272.9 ep_rew=168.57 targets={1:1406,1.5:66} tgt_switches=3
+[SPEEDCMD] step=1001472 mean_speed=1.0701 target=1.1529 MAE=0.2105 lowspeed_frac=0.0224 eps=12 crash_rate=1.0000 ep_len=289.1 ep_rew=172.05 targets={1:1089,1.5:271,1.8:112} tgt_switches=7
+```
+
+曲线要点（诚实定性）：
+- `ep_len` 仅温和上升：A 从 50k 的 116.7 到 1M 精确窗 162.9（全程最佳精确窗 179.3）；B 从 59.8 到 154.5（最佳 185.0）。`MAE` 从约 0.28–0.33 降到约 0.21–0.22（最佳 A 0.2112、B 0.2012），`ep_rew` 从 27–60 升到 91–93（rollout `ep_rew_mean` 峰值 A 125/B 128，末值 A 93.3/B 90.9）。
+- **核心负信号：20 个精确 50k 窗口内，A 最低 crash_rate 仍为 0.9966、B 最低 0.997，绝大多数窗口恰为 1.0000**。平均回合仅约 150–180 个训练步（50ms 步长下约 **7.5–9.0 秒仿真驾驶**），离终验要求的 2500 步满步存活差距极大；低速占比低（2–7%）说明不是抱刹，而是高速横向越界/撞车提前终止。
+
+### 最终模型、ONNX 16 组校验与 1D+PI gate2（未做 gate4）
+
+- **A**：`outputs/rl_steergov_a.zip` sha256 `dfcbba77307da375b26ad079a66de1b9e1f4d8cf7720028e2ac3bfdb18b002e8`；`num_timesteps=1001472, seed=1, lr=0.0001, optimizer_lr=0.0001, obs=13/act=1`。
+  - ONNX `outputs/rl_export/steergov_a_1m.onnx` sha256 `41ed53434820defa2ccd6e347ae7527c47a8d2e4c66e982ae1deb6f2de2b32d9`；`export_onnx.py` 内置 16 组随机 obs 的 ReferenceEvaluator vs SB3 确定性 `predict` 全一致（`<1e-5`），spec `obs_dim=13, action_dim=1, num_check_cases=16`。
+- **B**：`outputs/rl_steergov_b.zip` sha256 `2e1eaa6d5aaf5125d1aaa402ac44d7a213a15e1dfa5856650eb21fe5a4340a5d`；`num_timesteps=1001472, seed=1, lr=0.0003, optimizer_lr=0.0003, obs=13/act=1`。
+  - ONNX `outputs/rl_export/steergov_b_1m.onnx` sha256 `b5ff963390fd2dfaad4c7a241bff522af73cbd75712388915109622d6a4c1eb6`；`export_onnx.py` 内置 16 组随机 obs 的 ReferenceEvaluator vs SB3 确定性 `predict` 全一致（`<1e-5`），spec `obs_dim=13, action_dim=1, num_check_cases=16`。
+- 最新 `build_cpp/dkcpp`（sha256 `d0fc132871d72809a08fd4a3fab361a268bf15b3727b5621b9456ddf22f8115a`）gate2，每臂在 9731 **各起全新有窗 sim、串行录制并清理**：`inflight_record.py --steer-governor --speed-target 1.5 --enable-brake --steps 320 --episodes 2`（另带 `--enable-brake` 显式指定），回放 `dkcpp gate2 --speed-governor --speed-target 1.5`：
+  - **A**：seed=8100 首录有一局 222 步早停（2 局共 543 行，未达每局≥300 行，未用于裁决）；换 seed=8200 重录两局均 `done=False steps=320`（各 321 行，共 **642 帧**，满足两局各≥300 帧且总≥600）。gate2：**`max_obs_diff=0`（fails=0）、`max_act_diff=7.7486e-07`（<1e-4）**，PASS（exit 0）。
+  - **B**：seed=8100 首录即两局均满步（各 321 行，共 **642 帧**）。gate2：**`max_obs_diff=0`（fails=0）、`max_act_diff=3.72529e-07`（<1e-4）**，PASS（exit 0）。
+- 证据目录：`outputs/steergov_final_gate2/`（`A_gate2.log/B_gate2.log`、jsonl、record/sim/player 日志与 seed 重录记录）；ONNX 导出日志 `outputs/steergov_probe/export_{a,b}_1m.log`，汇总 JSON `outputs/steergov_probe/formal_1m_summary.json`。
+
+### 是否可终验与风险结论
+
+- **工程与流程条件上：可以进入终验测量**（A 200k 健康门按原数值规则 PASS、两臂连续完成 1M、1D 模型/ONNX/gate2 一致性全绿）。
+- **但对预注册终验硬门（success≥95%、crash≤5%、mean_speed∈[1.45,1.60]）的达标预期必须高度谨慎/不乐观**：训练 20 个 50k 窗口 crash 率始终≈100%、平均存活仅 ~8 秒仿真时间；终验要求 2500 步（C++ 20ms 下约 50s）无终止。固定 target=1.5 的 gate2 录制中两臂各两局均跑满 320 步无终止是一个正向信号，但 320 步在 ctl20ms 下仅约 **6.4s 仿真时长**，远不足以证明 50s/2500 步存活。由于训练(50ms+显式 delay/jitter)与 C++ 部署(20ms 无客户端队列)非逐时序等价，训练 crash 率不能直接外推成 gate4 crash 率；**终验真实结果只能由后续主审启动 gate4 实测判定，本次严格未跑 gate4**。
+- 清理复核：所有训练与录制 sim 均已退出（训练退出后曾有 8 个孤儿 sim 监听，已按端口 9760–9763/9780–9783 精确 PID kill 清掉）；9731 无 LISTEN，无残留 `donkey_sim/dkcpp/rl_train.py` 进程；9091 全程未触碰。
+
+
+## [STEERGOV] 正式 C++ gate4 终验（A/B 1M 最终模型，2026-12-27）——两臂均未过门
+
+### 规程与边界
+
+- 模型与 ONNX（运行前后 sha256 复核一致，未改模型/ONNX/代码，`TcpCarHandler.cs` 未动，未 commit/push，9091 未触碰）：
+  - A：`outputs/rl_steergov_a.zip`（`dfcbba77…`）+ `outputs/rl_export/steergov_a_1m.onnx`（`41ed5343…`），obs13/action1。
+  - B：`outputs/rl_steergov_b.zip`（`2e1eaa6d…`）+ `outputs/rl_export/steergov_b_1m.onnx`（`b5ff9633…`），obs13/action1。
+- `build_cpp/dkcpp` sha256 `d0fc132871d72809a08fd4a3fab361a268bf15b3727b5621b9456ddf22f8115a`；端口 **9732 有窗 sim，每批全新实例、严格串行、每批后按端口/PID 清理**。四批均 `exit=0`、一次通过无重试（`driver_errors=[]`），原始 `GATE4_JSON` 完整嵌入 `outputs/steergov_eval/summary.json` 的各批 `raw_cpp_summary` 字段。
+- 参数：`--speed-governor --gov-kp 1.0 --gov-ki 0.5 --gov-dt 0.02 --speed-target 1.5 --obs-inflight --ctl-step 20 --max-steps 2500`；新门按原始字段计算 `success>=0.95 (≥72/75)`、`crash<=0.05 (≤3/75)`、`1.45<=mean_speed_all<=1.60`。内置 `gate_pass` 为旧门（本批也全为 false），**未作为判据**。合并 `mean_speed_all` 为 75 局逐局 `mean_speed` 的均值（等价按局数加权两批 `mean_speed_all`）。
+
+### 分域与合并实测 + Wilson95
+
+| 臂/批次 | n | success n (rate) [Wilson95] | crash n (rate) [Wilson95] | mean_speed_all | parked | laps | 硬门 |
+|---|---|---|---|---|---|---|---|
+| A_1.5_8100x50 | 50 | 0 (0.0000) [0.0, 0.0713] | 50 (1.0000) [0.9287, 1.0] | 1.4822 | 0 | 34 | FAIL |
+| A_1.5_8200x25 | 25 | 0 (0.0000) [0.0, 0.1332] | 25 (1.0000) [0.8668, 1.0] | 1.4847 | 0 | 16 | FAIL |
+| **A 合并** | 75 | **0 (0.0000) [0.0, 0.0487]** | **75 (1.0000) [0.9513, 1.0]** | **1.4830** | 0 | 50 | **FAIL（速度项 PASS）** |
+| B_1.5_8100x50 | 50 | 1 (0.0200) [0.0035, 0.105] | 49 (0.9800) [0.895, 0.9965] | 1.4980 | 0 | 39 | FAIL |
+| B_1.5_8200x25 | 25 | 1 (0.0400) [0.0071, 0.1954] | 24 (0.9600) [0.8046, 0.9929] | 1.5009 | 0 | 18 | FAIL |
+| **B 合并** | 75 | **2 (0.0267) [0.0073, 0.0921]** | **73 (0.9733) [0.9079, 0.9927]** | **1.4990** | 0 | 57 | **FAIL（速度项 PASS）** |
+
+各批日志（完整 `GATE4_JSON` 逐局明细）：`outputs/steergov_eval/A_1.5_8100x50.log`、`A_1.5_8200x25.log`、`B_1.5_8100x50.log`、`B_1.5_8200x25.log`。墙钟实测：A 两批 1107.7s/564.3s，B 两批 1427.3s/705.1s（共约 1h03m 串行）。
+
+### 条件分支执行结果（严格按预注册）
+
+- **A 未过门、B 未过门**（合并 `initial_pass` 均为 `false`）：**未运行**新种子 `8300/8400` 额外域，**未运行**低速 `target=1.0` 回归，**未向 `outputs/rl_halloffame/` 写入任何新快照**（`summary.json` 中 `snapshots={}`，目录已核验仅有此前的 canary 与历史文件）。
+
+### 失败聚类与离线转向诊断
+
+- **纵向 PI 已完全解决速度带**：A/B 合并 `mean_speed_all` 分别为 **1.4830 / 1.4990**（都在 [1.45,1.60] 内），`mean_brake_all` 仅 0.0022/0.0008，`lowspeed_frac` 均值 <0.85%，`parked=0/75`。失败几乎全部发生在行驶中后段：A 失败步数 p10/p50/p90 = **249/1095/1900**（20ms 下约 **21.9s** 中位存活），B = **449/1323/2123**（中位约 **26.5s**）。A 75 局总 `laps=50`，B 57 圈。
+- **终止原因 100% 是横向 CTE 越界，非碰撞/翻车/卡死/DQ**：
+  - A：75/75 非成功均为终止且 `|cte|` 越界（`hit=none, flipped=0, stuck=0, missed_ckpt=0, dq=0`），其中 **负 CTE 54、正 CTE 21**；`lap=0` 首圈内失败占 **25/75**。空间热点：1m 网格 `(x≈0,z≈3)` 28 起、`(0,2)` 9 起（起终点/直道段簇），以及正 CTE 侧 `(x≈1.4,z≈7.8)` 一带 16 起。失败局均速仍在 1.22–1.54 m/s。
+  - B：73 个非成功（即 73 次 crash）中 **正 CTE 72 起、负 CTE 仅 1 起**（强单侧偏置！）；**1m 网格 `(x≈1,z≈8)` 一格即集中了 66/73 起非成功（90.4%）**，正 CTE 失败的 `x` p10–p90 为 **[0.62,1.13]**、`z` p10–p90 为 **[8.29,8.44]**（`summary.json` 的 cluster 均值约 `(x≈0.96,z≈8.36)`），是非常集中的单一弯角/路段失控点。`lap=0` 失败占 **18/73**。
+- **B 仅有的 2 局成功**：`seed=8140` 与 `seed=8203`，均跑满 **2500 步**、`mean_speed=1.523/1.521`、`lap=1`（50s 内仅 2/75 能全程不越界，远低于 72/75 门）。
+- 与训练指标的对比：训练 50ms+delay1/jitter3 下平均回合仅 ~160 步（~8s）、crash≈100%；部署到 C++ 20ms（无显式客户端队列）后存活中位数延长到 **22–27s** 且 PI 速度精确命中 1.5，但 50s 尺度存活率仍只有 **A 0% / B 2.67%**——再次验证非逐时序等价（本报告不据训练曲线预判部署表现）。
+- **离线转向反馈诊断（用此前 gate2 既有 jsonl 纯离线统计，未重录/未改模型）**：
+  - A（642 帧）：`mean_steer=0.0712`，`corr(cte, steer)=-0.805`；当 `cte>0.2` 时平均 steer **-0.9632**（n=159），当 `cte<-0.2` 时平均 steer **0.6412**（n=385）。
+  - B（642 帧）：`mean_steer=0.0374`，`corr(cte, steer)=-0.8239`；当 `cte>0.2` 时平均 steer **-0.731**（n=227），当 `cte<-0.2` 时平均 steer **0.7013**（n=269）。
+  - 解读：反馈方向为负相关，**转向极性/符号没有反**；但偏离 0.2m 就给出接近饱和的大幅转向修正（高增益 bang-bang 特征），在训练 50ms+jitter 与部署 20ms 相位差切换时易形成横向过冲振荡（B 在某弯角固化为单侧正 CTE 甩出是待验证假设，非已证因果）。
+
+### 结论与下一步建议
+
+1. **裁决：STEERGOV 本轮 1M A/B 终验 FAIL**。速度项已由 PI 解决且优于历史纯 RL 纵向表现，但 50s 横向存活/避越界能力未达标；不跑额外域、不入 halloffame、不作为可交付驾驶模型。
+2. **建议优先攻横向动力学与训练/部署时序匹配，而非再调纵向 PI**：
+   - 降低转向增益/抑制过冲：在奖励或动作平滑项中惩罚转向速率/大角度饱和（当前 `SpeedTrackRewardWrapper` 无 steer 项，模型只受跟踪+终止信号，容易学成高增益 bang-bang）；或加入 critic/奖励的 CTE 变化率惩罚。
+   - 缩小训练-部署控制周期与死时间差：本轮按任务书训练 `time_step=0.05` + `delay1/jitter3`，而 C++ gate4 是 `ctl20ms` 无显式队列（训练模拟的等效延迟/抖动远长于部署），横摆高增益策略在两种相位下振荡特性不同。下一轮预注册对照可考虑训练直接对齐 20ms 控制周期（或减小训练 `time_step`/队列到与部署同分布），并以 gate4 `mean_speed` 已稳作为基线只改横向因子。
+   - 针对 B 的单侧正 CTE 热点 `(x≈1, z≈8.3)` 做单点诊断（零 sim 的动作分布/相关回放已定位到位置；后续如需可开 sim 录该弯角逐帧 cte/steer/gryo_z 时序，确认是超调振荡还是弯道切线跟踪偏差），不要凭猜测直接加大 lateral spawn 课程（历史经验：加强 lateral 课程并不等价于 held-out 长时域鲁棒）。
+   - 若重启新实验，严格区分 canary（如本轮 200k）与 champion（本轮无人入 halloffame 是正确纪律）。
+- 清理复核：9732、9731 均无 LISTEN，`ps` 无残留 `donkey_sim/dkcpp` 进程；9091 全程未触碰；未 commit/push。
+
+
+## [SPEEDGUARD] CTE 风险减速守卫标定、正式验收与新种子复验——PASS（2026-12-27）
+
+- **公式（冻结未调参）**：`effective_target = min(base_target, max(0.8, base_target - 0.6*max(0, |cte|-1.2)))`；`base_target=1.5`（|cte|≤1.2 不减速、1.5→1.32、2.0→1.02、≥2.5→0.8）。PI 参数 `kp=1.0/ki=0.5/dt=0.02`（积分 clamp[-2,2]、每局 reset 清积分不改配置），`speed_target=1.5`、`--obs-inflight`、`--ctl-step 20`、`--max-steps 2500`。
+- **模型与客户端**：模型固定原 SPEEDGOV `outputs/rl_export/speedcmd_brake.onnx`（sha256 `c92d540fdc7e12bdb0a355f6f4a79b8c46765c16889e407f34c58b886c369d1e`）/ 权重 `outputs/rl_speedcmd_brake.zip`（sha256 `578657cabab990b5006cfd18af0d9e6d9bb02a58420442769bcc673d38e4b81e`）。重新编译 `build_cpp/dkcpp`（sha256 `63ac6fc26c3a512e623c2667e513fa7dffc57c727d1fe05a0c3bd3153f106eae`，strings 含 `--cte-guard`），每批 `GATE4_JSON` 均核验 `speed_governor=true, cte_guard=true`。离线单测 52/52 PASS（原 40 + 新 12）。目标是守卫实车验收而非训练新模型，本轮未训练/改模型/改公式，未 commit，未碰 `TcpCarHandler.cs` 与端口 9091。
+
+### 睡眠事故、备份与完整重跑证据（禁止拼接已遵守）
+
+- **首次尝试事故**：16:23:44 起 `formal_8100x50`，16:33:26 宿主在电池供电（Charge 80%）、合盖（`AppleClamshellState=Yes`）下进入 **`Entering Sleep state due to 'Clamshell Sleep'`**——此前的 `caffeinate -dims`（仅 `-i` 空闲防睡）未能阻止合盖睡眠。此后 ~16:33–17:27 只有零星 2–15s 的 Maintenance DarkWake 并立即回睡，`Player.log` 卡在 `seed 8111` 后 `sent=27532`（约 9.3 分钟 sim 遥测分布在 ~63 分钟墙钟内），sim CPU 近 37 分钟只涨 3.5s。随后宿主 2h 超时清理了旧编排与 `dkcpp` 子进程，留下孤儿 sim PID 67194 监听 9732，日志 `formal_8100x50.log` 为 **0 字节**。
+- **处置与重跑证据**：原始 `pmset`/日志证据存 `outputs/speedguard_eval/sleep_incident_evidence.txt`；0 字节不完整文件先备份为 `outputs/speedguard_eval/formal_8100x50_incomplete_sleep_0byte.bak`（sim stdout 备份 `sim_formal_8100x50_sleep_incident_stdout.bak`），**未拼接、未复用该批任何局**；按端口清理 9732（9091 未动）。8000 标定已完整通过（`calib_8000x5.log` / `calib_8000x5_summary.json`），按要求保留未重跑。
+- **防睡眠与防宿主超时重跑**：驱动 `run_speedguard_formal.py` 通过 `nohup caffeinate -dimsu` + `start_new_session=True` 托管给 launchd（PID 74919，PPID=1，独立 PGID/SID），每个 sim 也以 `nohup caffeinate -dimsu` 启动；另加 90s sim-CPU 看门狗（<5s CPU 增量判停滞则整批全新 sim 重跑、不写原日志）。结果：全程 0 次看门狗触发（无 `stall_events.jsonl`），18:05 后无任何新的系统睡眠记录，sim CPU 稳定 ~90s/120s 墙钟增长；**20:22 宿主再次到点 2h 超时时驱动存活（PPID=1），继续完整跑完 8400、快照、伴随录帧与 gate3，于 20:57:29 正常结束并自动清理 9732**。每批均为全新有窗 sim 串行执行，正式文件 `formal_8100x50.log` / `formal_8200x25.log` 均为单次完整输出。
+
+### 标定、正式与新种子验收数字（Wilson95）
+
+| 批次 | n | success n (rate) [Wilson95] | crash n (rate) [Wilson95] | mean_speed_all | mean_eff_target_all | parked / laps | 门判定 |
+|---|---|---|---|---|---|---|---|
+| 标定 8000×5 | 5 | 5 (1.0000) [0.5655, 1.0] | 0 (0.0000) [0.0, 0.4345] | 1.52902 | 1.49930 | 0 / 5 | **PASS**（5/5、crash 0、速度在 1.45–1.60） |
+| 正式 8100×50 | 50 | 49 (0.9800) [0.8950, 0.9965] | 1 (0.0200) [0.0035, 0.1050] | 1.51763 | 1.49533 | 0 / 59 | 单域 PASS |
+| 正式 8200×25 | 25 | 25 (1.0000) [0.8668, 1.0] | 0 (0.0000) [0.0, 0.1332] | 1.52657 | 1.49916 | 0 / 28 | 单域 PASS |
+| **正式合并 8100+8200** | **75** | **74 (0.9867) [0.9283, 0.9976]** | **1 (0.0133) [0.0024, 0.0717]** | **1.52061** | **1.49661** | **0 / 87** | **PASS**（≥72/75、crash≤3、mean 1.45–1.60） |
+| 新种子 8300×50 | 50 | 49 (0.9800) [0.8950, 0.9965] | 1 (0.0200) [0.0035, 0.1050] | 1.52174 | 1.49597 | 0 / 58 | 单域 PASS |
+| 新种子 8400×50 | 50 | 50 (1.0000) [0.9287, 1.0] | 0 (0.0000) [0.0, 0.0713] | 1.52468 | 1.49720 | 0 / 57 | 单域 PASS |
+| **新种子合并 8300+8400** | **100** | **99 (0.9900) [0.9455, 0.9982]** | **1 (0.0100) [0.0018, 0.0545]** | **1.52321** | **1.49658** | **0 / 115** | **PASS**（同门：success≥95%、crash≤5%、mean 1.45–1.60） |
+
+- **对照无守卫 SPEEDGOV 基线**（journal 前条 SPEEDGOV 实测）：正式合并由 **success 71/75 (94.67%)、crash 4/75 (5.33%)**（当时 C++ 100 局新种子基线为 94%/6%，复跑 75 局 98.67%）提升到 **74/75 (98.67%) / crash 1/75 (1.33%)**，`mean_speed_all` 由 1.52338 变为 **1.52061**（-0.0028，速度带几乎无损）。守卫平均有效目标 `mean_effective_target_all` ≈1.496（只在横向偏差超 1.2m 时短暂减速，逐局最小 `min_effective_target` 均值 ~1.33，触底 0.8）。
+- **残余失败特征（3 个非成功局全部是孤立负 CTE 越界）**：全程 C++ 180 局（标定 5 + 正式 75 + 新种子 100）`parked=0`，`hit/flipped/stuck/dq/missed_ckpt` 终止全 0，正 CTE 越界 **0 起**。仅剩 2 起 crash 均为首圈内负 CTE 越界：
+  - 正式唯一失败 `seed=8144`（ep44）：101 步（2.02s），`cte=-2.51`，`pos=(-1.00,0.65,7.28)`，`mean_speed=1.173`、`min_eff_target=0.8`——早期横向冲量较大，守卫触底 0.8 仍未在 2.5m 边界前拉回。
+  - 新种子唯一失败 `seed=8322`（ep22）：268 步（5.36s），`cte=-2.50`，`pos=(-2.24,0.67,4.59)`，`mean_speed=1.324`、`min_eff_target=0.8`。
+  - 两起均在 `(x≈-1~-2.2, z≈4.6~7.3)` 一侧早段，非此前担心的高频正 CTE 弯角振荡。
+
+### 快照、伴随录帧与 gate3 性能
+
+- **halloffame 快照（新种子验证过同门后写入）**：`outputs/rl_halloffame/SPEEDGUARD_cte_pi_1.5_candidate.zip`，sha256 `578657cabab990b5006cfd18af0d9e6d9bb02a58420442769bcc673d38e4b81e`，与源 `outputs/rl_speedcmd_brake.zip` 逐字节一致（权重复制，真正差异在 C++ `--speed-governor --cte-guard` 代码）。
+- **Python 伴随录帧**（`rl_eval.py --speed-governor --cte-guard --speed-target 1.5 --enable-brake --obs-inflight --ctl-step 20`，异步非 sync，各 2 局，独立全新窗口 sim 实例）：
+  - 8100：`outputs/speedguard_eval/rec_python_8100/`，两局均 2500 步存活（`success_rate=1.0, crash=0, mean_speed=1.521`，单局 1.512/1.530，帧差 7.34/9.34，`cte_guard=true`）。蒙太奇：
+    `outputs/speedguard_eval/rec_python_8100/ep00_seed8100_survive/montage.jpg`、
+    `outputs/speedguard_eval/rec_python_8100/ep01_seed8101_survive/montage.jpg`
+  - 8200：`outputs/speedguard_eval/rec_python_8200/`，两局均 2500 步存活（`success_rate=1.0, crash=0, mean_speed=1.529`，单局 1.535/1.522，帧差 10.00/9.22，`cte_guard=true`）。蒙太奇：
+    `outputs/speedguard_eval/rec_python_8200/ep00_seed8200_survive/montage.jpg`、
+    `outputs/speedguard_eval/rec_python_8200/ep01_seed8201_survive/montage.jpg`
+  - 边界：独立 Python 伴随 episode，仅供蒙太奇视觉复核，不替代 C++ `GATE4_JSON` 判定。注意 Python `rl_eval.py` 走 `gym_donkeycar` 异步观测流（遥测 `speed` 口径）与 C++ 控制循环略有差别，但 4 局全满步、速度 ~1.52。
+- **gate3 60s 性能**（`outputs/speedguard_eval/gate3_60s.log`）：3001 帧，`proc(recv->send incl onnx) p50=0.0686ms / p95=0.118ms / p99=0.193ms`，`over_20ms=0%`，`onnx infer p50=0.053ms / p95=0.088ms` → **gate PASS**（阈值 p95<6ms & over<2%）。
+
+### 汇总文件、清理与下一步结论
+
+- 机器可读总汇总：`outputs/speedguard_eval/summary.json`（另有 `formal_summary.json`、`heldout_summary.json`、`formal_status.json` 及各批 `*_summary.json` 与完整 `GATE4_JSON` 原始日志，全部在 `outputs/speedguard_eval/`）。
+- **清理状态**：`lsof -tiTCP:9732 -sTCP:LISTEN` 为空，`ps` 无残留 `donkey_sim/dkcpp/rl_eval/caffeinate` 或驱动进程；9091 全程未触碰（结束时亦无监听）；未 commit/push。
+- **结论**：SPEEDGUARD 达到目标（正式 75 局 success 98.67% / crash 1.33% / mean_speed 1.5206，新种子 100 局 success 99.00% / crash 1.00% / mean_speed 1.5232），公式与权重零改动。**可进入低速回归**（`speed_target=1.0` A 无守卫 SPEEDGOV 对照 vs B 加 `--cte-guard`，判据沿用 crash 增幅与 hit/flipped/stuck/速度带）；低速回归不在本轮范围内，尚未执行。

@@ -1,6 +1,6 @@
 # STEERGOV 预注册：PI 纵向闭环内单转向 PPO
 
-状态：**2026-12-27 预注册（正式 1M A/B 训练尚未执行）**。正式预注册模型/产物路径不变。另有实跑前单环境 4096 步烟训记录（产物在 `outputs/steergov_probe/{A,B}.zip`，非正式预注册模型，不用于终验；证据见 `outputs/rl_journal.md` `[STEERGOV]` 节）。正式执行训练前须确认系统内无其它 `rl_train.py` / `rl_eval.py` / `dkcpp` / `donkey_sim` 并发任务；A、B 两臂串行执行，端口段避开既有 9101/9201 段与任何在跑任务。
+状态：**2026-12-27 预注册 1M 训练与正式 C++ gate4 已执行完毕，两臂终验 FAIL（不晋级）**。正式模型 `outputs/rl_steergov_a.zip` / `outputs/rl_steergov_b.zip`（连续单进程 `num_timesteps=1,001,472`，489 个 rollout、200k 后未 resume；训练按主审显式 `--eval-envs 0`）。A 200k 健康门 PASS；200k canary 在 `outputs/rl_halloffame/STEERGOV_CANARY_{A,B}_200000_steps.zip`（非冠军）。正式 gate4（target1.5，合并 75 局）：A `success=0.0 / crash=1.0 / mean_speed=1.4830`，B `success=0.0267 / crash=0.9733 / mean_speed=1.4990`，速度项均达标但 success/crash 硬门均未过 → 按预注册未跑 8300/8400 与低速 target=1.0 额外域，未入 halloffame。全部原始 `GATE4_JSON`、Wilson95 与失败聚类在 `outputs/steergov_eval/summary.json`，详见 `outputs/rl_journal.md` 末尾 gate4 终验章节。
 
 ## 1. 冻结语义与 PI 常量
 

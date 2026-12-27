@@ -151,6 +151,7 @@ struct Args {
     bool has_speed_target = false;
     double speed_target = 1.5;
     bool speed_governor = false;  // SPEEDGOV:仅 gate4,模型出 steer + PI 纵向接管油门/刹车
+    bool cte_guard = false;       // SPEEDGUARD:仅 gate4 且须配 --speed-governor,CTE 风险减速守卫
     double gov_kp = 1.0;
     double gov_ki = 0.5;
     double gov_dt = 0.02;
@@ -173,6 +174,7 @@ static Args parse_args(int argc, char** argv) {
         else if (k == "--obs-inflight") a.obs_inflight = true;
         else if (k == "--speed-target") { a.speed_target = std::stod(next()); a.has_speed_target = true; }
         else if (k == "--speed-governor") a.speed_governor = true;
+        else if (k == "--cte-guard") a.cte_guard = true;
         else if (k == "--gov-kp") a.gov_kp = std::stod(next());
         else if (k == "--gov-ki") a.gov_ki = std::stod(next());
         else if (k == "--gov-dt") a.gov_dt = std::stod(next());
@@ -272,12 +274,19 @@ struct SpeedGovernor {
     double kp = 1.0;
     double ki = 0.5;
     double dt = 0.02;
+    bool cte_guard = false;
+    double effective_target = 1.5;
     double integral = 0.0;
 
     void reset() { integral = 0.0; }
 
-    std::array<double, 2> update(double forward_vel) {
-        const double err = target - forward_vel;
+    std::array<double, 2> update(double forward_vel, double cte = 0.0) {
+        if (cte_guard) {
+            effective_target = std::min(target, std::max(0.8, target - 0.6 * std::max(0.0, std::fabs(cte) - 1.2)));
+        } else {
+            effective_target = target;
+        }
+        const double err = effective_target - forward_vel;
         integral = std::clamp(integral + err * dt, -2.0, 2.0);
         const double u = kp * err + ki * integral;
         if (u >= 0.0) return {std::min(1.0, u), 0.0};
@@ -464,6 +473,9 @@ struct EpResult {
     double mean_throttle = 0.0;
     double brake_sum = 0.0;
     double max_brake = 0.0;
+    double eff_target_sum = 0.0;
+    double min_eff_target = 0.0;
+    double mean_eff_target = 0.0;
     double low_n = 0;
     int lap = 0;
     bool missed_checkpoint = false;
@@ -492,9 +504,12 @@ static EpResult run_episode(dk::SimClient& c, dk::Policy& policy, dk::ObsState& 
         double throttle = act.size() >= 2 ? static_cast<double>(act[1]) : 0.0;
         double brake = act.size() >= 3 ? static_cast<double>(act[2]) : 0.0;
         if (gov != nullptr) {
-            const auto tb = gov->update(st.forward_vel);
+            const auto tb = gov->update(st.forward_vel, st.cte);
             throttle = tb[0];
             brake = tb[1];
+            out.eff_target_sum += gov->effective_target;
+            out.min_eff_target = out.steps == 0 ? gov->effective_target
+                                                : std::min(out.min_eff_target, gov->effective_target);
         }
         st.record_action(act[0], static_cast<float>(throttle));  // 在飞历史记实际发出的 steer/throttle
         send_control(c, act[0], throttle, brake);
@@ -527,6 +542,8 @@ static EpResult run_episode(dk::SimClient& c, dk::Policy& policy, dk::ObsState& 
     out.aborted = st.aborted;
     out.mean_speed = out.speed_sum / std::max(out.steps, 1);
     out.mean_throttle = out.throttle_sum / std::max(out.steps, 1);
+    out.mean_eff_target = out.eff_target_sum / std::max(out.steps, 1);
+    if (out.steps == 0) out.min_eff_target = out.mean_eff_target;
     out.parked = out.mean_speed < 1.0;
     out.crash = out.reason.rfind("terminated", 0) == 0;
     out.success = !out.parked && !out.crash && out.steps >= max_steps;
@@ -554,10 +571,13 @@ static int gate4(const Args& a) {
     gov.kp = a.gov_kp;
     gov.ki = a.gov_ki;
     gov.dt = a.gov_dt;
+    gov.cte_guard = a.cte_guard;
     SpeedGovernor* gov_ptr = a.speed_governor ? &gov : nullptr;
+    std::cout << "[gate4] cte_guard=" << (a.cte_guard ? "on" : "off") << "\n";
     if (a.speed_governor) {
         std::cout << "[gate4] speed_governor=on kp=" << gov.kp << " ki=" << gov.ki
                   << " dt=" << gov.dt << " target=" << gov.target
+                  << " cte_guard=" << (gov.cte_guard ? "on" : "off")
                   << " steer_source=act[0]\n";
     } else if (policy.act_dim() == 1) {
         std::cout << "[gate4] WARNING: 1D model without --speed-governor -> throttle=0 brake=0 "
@@ -574,6 +594,9 @@ static int gate4(const Args& a) {
             {"mean_throttle", r.mean_throttle},
             {"brake_sum", r.brake_sum}, {"mean_brake", r.brake_sum / std::max(r.steps, 1)},
             {"max_brake", r.max_brake},
+            {"cte_guard", a.cte_guard},
+            {"mean_effective_target", r.mean_eff_target},
+            {"min_effective_target", r.min_eff_target},
             {"lowspeed_frac", r.low_n / std::max(r.steps, 1)},
             {"lap", r.lap}, {"missed_checkpoint", r.missed_checkpoint},
             {"dq", r.dq}, {"aborted", r.aborted},
@@ -585,15 +608,19 @@ static int gate4(const Args& a) {
                   << " steps=" << r.steps << " mean_speed=" << r.mean_speed
                   << " mean_throttle=" << r.mean_throttle
                   << " mean_brake=" << (r.brake_sum / std::max(r.steps, 1))
-                  << " max_brake=" << r.max_brake << " lap=" << r.lap
+                  << " max_brake=" << r.max_brake
+                  << " mean_eff_target=" << r.mean_eff_target
+                  << " min_eff_target=" << r.min_eff_target << " lap=" << r.lap
                   << (r.parked ? " PARKED" : "") << " -> " << r.reason << "\n";
     }
     const size_t n = eps.size();
     size_t valid_n = 0, crash_n = 0, parked_n = 0, success_n = 0, crash_valid = 0;
     long laps_all = 0, laps_valid = 0;
     double sum_ms_all = 0, sum_ms_valid = 0, sum_r_valid = 0, sum_steps_valid = 0;
+    double sum_eff_target_all = 0;
     for (const auto& e : eps) {
         sum_ms_all += e.mean_speed;
+        sum_eff_target_all += e.mean_eff_target;
         laps_all += e.lap;
         if (e.parked) parked_n++;
         else {
@@ -626,6 +653,8 @@ static int gate4(const Args& a) {
               << " avg_steps=" << sum_steps_valid / dv
               << " mean_speed_valid=" << mean_speed_valid
               << " mean_speed_all=" << mean_speed_all
+              << " cte_guard=" << (a.cte_guard ? "on" : "off")
+              << " mean_effective_target_all=" << (sum_eff_target_all / dn)
               << " success_all=" << success_all << " crash_all=" << crash_all
               << " parked_all=" << parked_all << " laps=" << laps_all << "\n";
     json summary = {
@@ -645,6 +674,8 @@ static int gate4(const Args& a) {
         {"seed_base", a.seed_base}, {"max_steps", a.max_steps},
         {"park_epsilon", 1.0}, {"gate_pass", gate_pass},
         {"speed_governor", a.speed_governor},
+        {"cte_guard", a.cte_guard},
+        {"mean_effective_target_all", sum_eff_target_all / dn},
         {"kp", a.gov_kp}, {"ki", a.gov_ki}, {"dt", a.gov_dt},
         {"per_episode", per_ep},
     };
@@ -697,6 +728,12 @@ int main(int argc, char** argv) {
     try {
         std::string mode = argv[1];
         Args a = parse_args(argc, argv);
+        if (a.cte_guard) {
+            if (mode != "gate4")
+                throw std::runtime_error("--cte-guard is only effective for gate4");
+            if (!a.speed_governor)
+                throw std::runtime_error("--cte-guard requires --speed-governor");
+        }
         if (mode == "gate1") return gate1(a);
         if (mode == "gate2") return gate2(a);
         if (mode == "gate3") return gate3(a);

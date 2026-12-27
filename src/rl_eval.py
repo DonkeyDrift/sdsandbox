@@ -219,6 +219,8 @@ except ImportError:
 
 
 def validate_speed_governor_args(args):
+    if getattr(args, "cte_guard", False) and not getattr(args, "speed_governor", False):
+        raise SystemExit("--cte-guard 要求同时指定 --speed-governor")
     if getattr(args, "speed_governor", False):
         if args.speed_target is None or not args.enable_brake:
             raise SystemExit("--speed-governor 要求同时指定 --speed-target 与 --enable-brake")
@@ -280,6 +282,7 @@ def _build_eval_summary(results, args, model_sha256=None):
             "enable_brake": args.enable_brake, "speed_target": args.speed_target,
             "obs_inflight": args.obs_inflight,
             "speed_governor": getattr(args, "speed_governor", False),
+            "cte_guard": getattr(args, "cte_guard", False),
             "model_sha256": model_sha256,
         },
     }
@@ -341,6 +344,8 @@ def parse_args():
                         help="观测末尾追加策略最近 2 步 steer/throttle(inflight 只做观测增广,不加动作延迟)")
     parser.add_argument("--speed-governor", action="store_true", default=False,
                         help="PI 纵向接管油门/刹车(模型只出 steer),需同时指定 --speed-target 与 --enable-brake")
+    parser.add_argument("--cte-guard", action="store_true", default=False,
+                        help="CTE 风险减速守卫(固定公式,需配 --speed-governor),仅影响纵向 effective target")
     return parser.parse_args()
 
 
@@ -398,10 +403,11 @@ def main():
         env = ActionDelayWrapper(env, delay=0, jitter=0, obs_inflight=args.obs_inflight)
         if args.obs_inflight:
             print("[rl_eval] obs_inflight 开启(纯观测增广,动作延迟 0)")
-    governor = SpeedGovernor(args.speed_target) if args.speed_governor else None
+    governor = (SpeedGovernor(args.speed_target, cte_guard=args.cte_guard)
+                if args.speed_governor else None)
     if governor is not None:
-        print("[rl_eval] speed_governor 开启: kp=%.4g ki=%.4g dt=%.4g target=%.4g(模型只出 steer)"
-              % (governor.kp, governor.ki, governor.dt, governor.target))
+        print("[rl_eval] speed_governor 开启: kp=%.4g ki=%.4g dt=%.4g target=%.4g(模型只出 steer) cte_guard=%s"
+              % (governor.kp, governor.ki, governor.dt, governor.target, governor.cte_guard))
     if args.frame_stack > 0:
         from gymnasium.wrappers import FrameStackObservation
         env = MergeStack(FrameStackObservation(env, stack_size=args.frame_stack))
@@ -455,7 +461,7 @@ def main():
                     break
                 if governor is not None:
                     action = governor.update(float(info.get("forward_vel", 0.0)),
-                                             model_action[0])
+                                             model_action[0], cte=info.get("cte"))
                 else:
                     action = model_action
                 obs, reward, terminated, truncated, info = env.step(action)
@@ -487,6 +493,7 @@ def main():
                 "mean_throttle": round(thr_sum / max(steps, 1), 4),
                 "mean_brake": round(brk_sum / max(steps, 1), 4),
                 "speed_governor": bool(args.speed_governor),
+                "cte_guard": bool(args.cte_guard),
             })
         parked = mean_speed < args.progress_gate
         frame_diff = detect_park(rec_dir, args.park_epsilon) if rec_dir else None
