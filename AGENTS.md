@@ -2,11 +2,11 @@
 
 ## 工程结构
 
-- Unity 工程在 `sdsim/`（版本固定 2022.3.49f1，见 `sdsim/ProjectSettings/ProjectVersion.txt`），游戏代码在 `sdsim/Assets/Scripts/`。
+- Unity 工程在 `sdsim/`（版本以 `sdsim/ProjectSettings/ProjectVersion.txt` 为准，当前 2022.3.62f3），游戏代码在 `sdsim/Assets/Scripts/`。
 - Python 客户端在 `src/`（TCP 9091 控制 / 9092 私网 API）。
 - 构建产物 `build/`、分发 `dist/` 均被 gitignore，不进仓库。
 
-## 构建与打包（macOS，Unity 路径 `/Applications/Unity/Hub/Editor/2022.3.49f1/Unity.app/Contents/MacOS/Unity`）
+## 构建与打包（macOS，Unity 路径 `/Applications/Unity/Hub/Editor/<ProjectVersion>/Unity.app/Contents/MacOS/Unity`，当前 2022.3.62f3）
 
 - 编译检查：`-batchmode -projectPath sdsim -quit -logFile build/unity-compile-check.log`（增量约 10s，看日志无 `error CS`）。
 - 出 app：加 `-executeMethod BuildCommand.Build -buildTargetStandaloneOSX <绝对路径>/build/donkey_sim.app`（`sdsim/Assets/Editor/BuildCommand.cs`，自动编 EditorBuildSettings 里全部 11 个场景）。
@@ -19,6 +19,14 @@
 - app 场景流程是 menu → 赛道，跨场景存活的运行时对象必须 `DontDestroyOnLoad`。
 - 键盘驾驶走 CrossPlatformInput 虚拟轴（`JoystickCarControl.cs`）；硬编码快捷键（如 `Input.GetKeyDown`）需游戏窗口聚焦才收得到。
 - RL 协议 smoke 测试：`python3 src/rl_smoke_test.py`（需先起 app；24 项断言覆盖遥测新字段/time_scale/随机出生/seed 确定性/deadman/同步步进/无图像模式）。
+
+## macOS 后台帧率 / App Nap 保帧（2026-12-27 新增）
+
+- **独立保帧构建**：`./tools/build_macos_background.sh`——先用 `xcrun clang++ -std=c++17 -fobjc-arc -fvisibility=hidden -dynamiclib -O2 -arch arm64 -arch x86_64 -mmacosx-version-min=11.0 ... -framework Foundation` 编译双架构 `sdsim/Assets/Plugins/libMacBackgroundKeeper.dylib`（DllImport 名 `"MacBackgroundKeeper"`，源码在 `tools/mac_background_keeper/MacBackgroundKeeper.mm`，放 `tools/` 是为了避免 Unity 把 `Assets` 下的 `.mm` 当 source plugin 重复编译），再跑 `BuildCommand.Build`（`-buildTarget StandaloneOSX -buildTargetStandaloneOSX <绝对路径>`）。默认输出 **`build/donkey_sim_background.app`**、日志 `build/unity-background-build.log`，**硬拒绝输出 `donkey_sim.app`**；只编插件用 `--plugin-only`；Unity 路径按 `ProjectVersion.txt` 解析（可用 `UNITY_BIN` 覆盖）。
+- C# 自举：`sdsim/Assets/Scripts/MacBackgroundKeeper.cs` 在 `BeforeSceneLoad` 极早执行，纯静态、不建额外 GameObject、不依赖 menu 场景、跨场景不重入；所有平台 `Application.runInBackground = true`；仅 `UNITY_STANDALONE_OSX && !UNITY_EDITOR` 调 DllImport（Editor 绝不加载原生库）。启动日志、焦点日志（`Application.focusChanged`）和 pause/resume 日志（原生 `NSApplicationWillResignActive`/`DidBecomeActive` 通知经函数指针回调打 `OnApplicationPause(paused=...)`）都在 `Player.log` 带 `[MacBackgroundKeeper]` 前缀；`Application.quitting`/DomainUnload 时释放活动令牌。
+- **`runInBackground` 不能替代 `NSProcessInfo` 活动**：`Application.runInBackground=true` 只是告诉 Unity 在窗口非活跃时继续跑主循环/渲染，**无法阻止 macOS App Nap** 对被遮挡/非活跃 App 做定时器合并、降低调度优先级和 CPU 限流；必须用 `[[NSProcessInfo processInfo] beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical) reason:...]` 持有活动令牌才能禁 App Nap（SDK 里 `NSProcessInfo` 没有 `setActivityOptions:` 方法，选项直接传给 `beginActivityWithOptions:`）。注意 `NSActivityUserInitiated` 自带 `IdleSystemSleepDisabled`（防系统空闲睡眠），但**防不了合盖（clamshell）睡眠**——合盖睡眠是硬件/电源策略，不在 App Nap 范畴。
+- **量化遥测物理网格与 App Nap 的差异**：量化遥测（`car_config ctl_step_ms`）由 FixedUpdate 物理网格驱动对齐到固定仿真时刻，非量化遥测直接挂在 Update 渲染循环上。App Nap 降主循环帧率时：非量化遥测帧率随渲染帧 1:1 下跌（实测窗口遮挡/后台可跌到 ~12fps 甚至更低）；量化遥测在 FixedUpdate 里虽仍按 `fixedDeltaTime` 步进，但 Unity 每渲染帧只能补跑有限次固定步（受 `maximumDeltaTime` 封顶），低渲染帧率下物理追赶被截断或集中爆发，**墙钟上的遥测到达间隔同样拉长/抖动**，不是「固定步长就不受影响」。判断 App Nap 是否消除要看墙钟帧间隔（`frame_id` 到达间隔 p50/p95），不能只看仿真内步数。
+- **`caffeinate -dimsu` 只是外部辅助，不是应用内修复**：它是独立命令行进程持有的电源断言（`-d` 防显示器睡眠、`-i` 防系统空闲睡眠、`-m` 防磁盘睡眠、`-s` 防睡眠、`-u` 模拟用户活跃），能减轻整机空闲睡眠/降频诱因，但**不会替目标 App 解除 App Nap 定时器合并/CPU 节流，也防不住电池合盖睡眠**，进程退出即失效。验收应用内修复应以 `Player.log` 的 `[MacBackgroundKeeper] Startup: runInBackground=True, nativeActivity=True` 及切后台/遮挡后的实测帧间隔为准（`pmset -g assertions` 可旁证进程 activity assertion 存在）。
 
 ## RL 训练协议（2026-10-17 新增）
 
