@@ -2357,3 +2357,121 @@ B 四个 50k 原始行：
   - 旧 app 同样测试：`render_fps` 也稳在 ~120、`send_fps` ~20/50、`tx_drop=0`——**本机未复现旧版 App Nap 式持续掉帧基线**（非量化有效 19.70fps / p50 50.01ms / p95 50.80ms / max 961.1ms；量化第 1 轮 49.54fps / p50 17.14 / p95 25.52 / max 553ms，第 2 轮 49.90fps / max 203.7ms）。`pmset` 证据显示 Unity Audio 为 sim 进程自身持有 `coreaudiod` `PreventUserIdleSystemSleep`（音频播放豁免 App Nap），且系统 `SleepDisabled=1`、有 ToDesk 断言；但 `pmset` 同时证实只有保帧 app 持有 `"DonkeySim telemetry/physics background keep-alive"` 的 `NSProcessInfo` 断言，旧 app 没有。
   - 偶发尖峰非后台 App Nap 特有：保帧 app 复测第 2 轮在前台 fg1 第 1.45s 也出现 535ms 停顿、后台第 27.2s 出现 971ms 停顿后立刻回 120fps；显式 `hide`（`visible=false`）瞬间新旧 app 都固定出现一次 ~1.0s 主线程阻塞（`render_fps` EMA 单桶降到 16.5/16.7，下一桶回 120）。测试期间其他桌面程序（`DeepSeek Harness` ShipIt 更新、`Microsoft Edge`、`QuickTime Player`、`ZCode`）多次抢占前台（日志出现脚本外的 `OnApplicationFocus` 抖动），定位为共享桌面外部焦点干扰/窗口隐藏同步切换尖峰，而非 App Nap 持续降帧，不编造旧版持续掉帧。
 - **结论与限制**：保帧补丁已实现并在系统层生效（App Nap 豁免断言真实持有），保帧 app 后台节拍稳定达标；但因本机旧基线未发生持续后台掉帧，结论为「机制生效、无持续掉帧可修」，不宣称实证治愈持续掉帧。剩余限制：`NSProcessInfo` 与 `caffeinate` 均防不了**合盖睡眠**（另属硬件/电源策略）；显式隐藏窗口瞬间的 OS/Unity 主线程同步停顿与外部程序抢焦点尖峰不被 activity 消除。清理：所有测试 sim 已按端口关闭，9733/9734/9091 均无监听、无残留 `donkey_sim`/`caffeinate` 进程。
+
+
+### [SPEED18] speed_target=1.8 正式拉伸测量（8100×50 + 8200×25，合并 75 局）——大幅退化（2026-12-28）
+
+- **冻结设置**：模型 `outputs/rl_export/speedcmd_brake.onnx`（sha256 `c92d540fdc7e12bdb0a355f6f4a79b8c46765c16889e407f34c58b886c369d1e`），二进制 `build_cpp/dkcpp`（sha256 `63ac6fc26c3a512e623c2667e513fa7dffc57c727d1fe05a0c3bd3153f106eae`，含 `--cte-guard` 与 staged `forward_vel` 语义）。两批命令均为 `build_cpp/dkcpp gate4 --port 9732 --ctl-step 20 --onnx outputs/rl_export/speedcmd_brake.onnx --speed-governor --cte-guard --gov-kp 1.0 --gov-ki 0.5 --gov-dt 0.02 --speed-target 1.8 --obs-inflight --max-steps 2500 --seed-base <8100|8200> --episodes <50|25>`，公式与 PI 常量全程未改，失败后未调参。
+- **运行与防睡眠/清理证据**：启动前无训练/其他评测并发，9732 与 9091 均无监听。驱动以 `nohup caffeinate -dimsu` + `start_new_session=True` 脱离会话（PPID=1，PID 94994）运行，每个 sim 也用 `nohup caffeinate -dimsu build/donkey_sim.app/Contents/MacOS/donkey_sim --rl --port 9732` 有窗启动；两批各用全新 sim 实例（PID 95015、3073），均一次跑完（attempt=1，墙钟分别 451.5s / 255.8s，总墙钟 734s）。全程 0 次看门狗停滞重跑、无 `stall_events.jsonl`，`pmset` 在 2026-12-28 测量期间无 `Entering Sleep` 记录。结束时 9732 无 LISTEN、无残留 `donkey_sim/dkcpp/run_speed18/caffeinate` 进程；9091 全程未触碰（结束时也无监听）。
+- **`gate_pass` 口径**：两批原始 `GATE4_JSON` 均为 `speed_target=1.8, speed_governor=true, cte_guard=true, gate_pass=null`（target 非 1.5 时内置门不计算，预期行为）。下表全部解析原始 `GATE4_JSON`（`mean_speed_all` 为逐局 `mean_speed` 等权均值，`success` 为跑满 2500 步且非 crash/parked），未看退出码或 `gate_pass`。
+- **机器可读汇总**：`outputs/speed18_eval/summary.json`（含双域与合并统计、Wilson95、全部 75 个失败局的 `seed/reason/reason_class/steps/mean_speed/mean_effective_target/min_effective_target`（完整 CTE 与 `pos` 在 `reason` 内）、机制观察、哈希与清理核验）；原始日志为 `outputs/speed18_eval/gov_1.8_8100x50.log` 与 `outputs/speed18_eval/gov_1.8_8200x25.log`，各含且仅含 1 行 `GATE4_JSON`。
+
+| 批次 | n | success n (rate) [Wilson95] | crash n (rate) [Wilson95] | parked | mean_speed_all | mean_effective_target_all | laps |
+|---|---|---|---|---|---|---|---|
+| 8100x50 | 50 | 0 (0.00%) [0.0, 0.071348] | 50 (100.00%) [0.928652, 1.0] | 0 | 1.65308 | 1.71603 | 9 |
+| 8200x25 | 25 | 0 (0.00%) [0.0, 0.133192] | 25 (100.00%) [0.866808, 1.0] | 0 | 1.67536 | 1.72504 | 3 |
+| **合并 8100+8200** | **75** | **0 (0.00%)** [0.0, 0.048724] | **75 (100.00%)** [0.951276, 1.0] | **0** | **1.66051** | **1.71904** | **12** |
+
+- **与 SPEEDGUARD 1.5 正式结果对比**（同 seed-base、同 75 局、同模型/PI/守卫公式）：
+  - 1.5 正式：8100×50 为 success **49/50 (98.00%) [0.8950, 0.9965]**、crash **1/50**、mean_speed **1.51763**、laps 59；8200×25 为 **25/25 (100%) [0.8668, 1.0]**、crash **0/25**、mean_speed **1.52657**、laps 28；合并 **74/75 (98.67%) [0.9283, 0.9976]**、crash **1/75 (1.33%) [0.0024, 0.0717]**、mean_speed **1.52061**、mean_eff_target **1.49661**、laps **87**、parked **0**。
+  - 1.8 拉伸：合并 success 由 74/75 降至 **0/75**（-74 局，成功率 -98.67pp），crash 由 1/75 升至 **75/75**（+74 局，+98.67pp），`mean_speed_all` 由 **1.52061** 升至 **1.66051**（+0.13990 m/s，但仍比目标 1.8 低 0.13949 m/s），laps 由 **87** 降至 **12**（-75）。8100 与 8200 两个域同步 0% 成功，说明不是单一域或个别 seed 现象。
+
+#### 失败 seed 与原因（75/75 全部失败）
+
+- 失败 seed 集合即全部测试 seed：**8100–8149（50 个）与 8200–8224（25 个）**。每一局 `reason` 都是 `terminated(cte=<值> hit=none flipped=0 missed_ckpt=0 dq=0 stuck=0.00 lap=<0或1> pos=(...))`：**75 起全部是 CTE 越过 ±2.5m 边界**；`hit=none` 75/75、`flipped=0` 75/75、`stuck=0.00` 75/75、`missed_ckpt=0` 75/75、`dq=0` 75/75、`aborted=false` 75/75，且 `parked=false` 75/75（逐局 mean_speed 最低 1.3074）。其中负 CTE **62 起**（范围 -2.60~-2.50），正 CTE **13 起**（范围 +2.50~+2.64）。
+- 下面列出全部失败 seed 及终止时精确 `cte`（每局其余终止字段均为上面的全零/无碰撞组合；精确 `pos/steps` 见 `summary.json` 与 `GATE4_JSON.per_episode`）：
+- 8100:-2.57, 8101:-2.57, 8102:-2.52, 8103:-2.51, 8104:-2.52, 8105:-2.51, 8106:-2.56, 8107:-2.50, 8108:-2.54, 8109:-2.57
+- 8110:-2.51, 8111:-2.55, 8112:-2.55, 8113:-2.51, 8114:-2.57, 8115:2.52, 8116:-2.53, 8117:-2.52, 8118:-2.53, 8119:2.50
+- 8120:-2.53, 8121:-2.54, 8122:-2.53, 8123:2.51, 8124:-2.53, 8125:-2.54, 8126:-2.56, 8127:-2.51, 8128:-2.52, 8129:-2.57
+- 8130:-2.56, 8131:-2.60, 8132:2.58, 8133:-2.51, 8134:2.55, 8135:-2.50, 8136:2.57, 8137:-2.52, 8138:2.59, 8139:-2.55
+- 8140:-2.54, 8141:-2.56, 8142:2.64, 8143:-2.55, 8144:-2.53, 8145:-2.55, 8146:-2.54, 8147:-2.56, 8148:-2.50, 8149:-2.50
+- 8200:-2.52, 8201:-2.51, 8202:-2.59, 8203:-2.52, 8204:-2.52, 8205:2.57, 8206:-2.53, 8207:2.56, 8208:-2.54, 8209:2.53
+- 8210:-2.50, 8211:-2.55, 8212:-2.56, 8213:-2.56, 8214:-2.54, 8215:-2.57, 8216:-2.53, 8217:-2.52, 8218:-2.52, 8219:-2.51
+- 8220:2.52, 8221:-2.50, 8222:-2.51, 8223:-2.52, 8224:2.51
+
+#### 机制观察（仅解释，不改公式/常量）
+
+- **守卫在 1.8 下提前进入有效减速区，但下限 0.8 的触发点在越界点之外**：冻结公式为 `effective_target = min(base, max(0.8, base - 0.6*max(0, |cte|-1.2)))`。base=1.5 时 `|cte|=2.3667m` 即触底 0.8（越界阈值 2.5m 之前）；base=1.8 时要到 **`|cte|=2.8667m`** 才触底 0.8，已超出 2.5m 终止线，而在 `|cte|=2.5m` 边界处目标仍为 **1.02 m/s**。实测两批 `min_eff_target` 普遍停在 ~1.02–1.06：**75/75 局都触发过守卫减速**（`min_eff_target<1.8`），但 **0/75 局触及 0.8 下限**，逐局 `min_eff_target` 均值 1.0420（1.5 正式为 1.3540）。这说明失败不是“守卫没触发”。
+- **非触底段同一 CTE 下有效目标恒高 0.3 m/s，横向减速强度相对车速不足**：对 `|cte|>1.2` 且未触底的区段，`base - 0.6(|cte|-1.2)` 随 base 平移，因此 1.8 相对 1.5 始终多 0.3 m/s 的目标速度（例如 `|cte|=1.5` 时 1.62 vs 1.32，`2.0` 时 1.32 vs 1.02）。合并平均油门由 1.5 的 **0.2479** 升至 **0.4104**，平均刹车由 **0.00388** 变为 **0.01112**；平均实际速度虽比 1.8 低 0.1395，却比 1.5 基线高 **0.1399 m/s**，冻结的转向权重在该速度段无法维持横向误差在 ±2.5m 内。
+- **失效高度集中于早期横向越界且负 CTE 占主导**：合并逐局步数 min/median/mean/max 为 **80 / 344 / 406.33 / 1042**（中位数仅 6.88s，1.5 基线中位数 2500 步、均值 2468 步），**0 局跑满 2500 步**，**63/75 (84%) 在首圈未完成（`lap=0`）即终止**，其余 12 局 `lap=1`，laps 合计 12。守卫公式对 `|cte|` 完全对称，但失败 **62 负 vs 13 正**（82.7% 为负 CTE），表明不对称主要来自该速度下转向/赛道几何与 PI 横向载荷耦合的救车动力学，而不是守卫方向偏置。
+- **结论**：在冻结的 SPEEDGUARD 守卫公式与 PI/转向模型下，`speed_target=1.8` 是明确的速度拉伸断点：两车域和合并均为 success 0%、crash 100%（纯 CTE 越界、零碰撞/翻车/卡死/停车），并伴随有效目标与平均实速双降但仍不足以拉住横向偏差。按要求未据此调参或修改公式。
+
+
+### [FAILTRACE] SPEEDGUARD 1.5 失败逐帧记录、5000 步长时新种子测量与 1.8 失败机制总结（2026-12-28 凌晨，全部实测完成）
+
+- **协议与不变性核验**：模型 `outputs/rl_export/speedcmd_brake.onnx`（sha256 `c92d540fdc7e…` 前后不变）；`--speed-governor --cte-guard --gov-kp 1.0 --gov-ki 0.5 --gov-dt 0.02 --obs-inflight --ctl-step 20 --speed-target 1.5`，公式/PI/模型零改动。C++ 使用含 `--trace` 的 `/tmp/dkcpp-trace-build/dkcpp`（sha256 `0924fd03eabe…`，只编在 `/tmp` 与独立目录），仓库 `build_cpp/dkcpp`（sha256 `63ac6fc2…`）与 `TcpCarHandler.cs`（sha256 `84955444…`）前后哈希均未变（`TcpCarHandler.cs` 既有未提交改动非本轮产生，本轮未碰）。全程未 commit/push、未改训练配置与正式门。
+- **防睡眠与端口纪律**：驱动以 `nohup caffeinate -dimsu python3 -u outputs/failtrace_run/run_failtrace.py`（`start_new_session` 脱离会话，任务 PID 14292）运行；每个 sim 以 `nohup caffeinate -dimsu build/donkey_sim.app/Contents/MacOS/donkey_sim --rl --port 9732` 有窗启动，`--trace <dir>` 开启 FAILTRACE。4 批各用全新 sim，Task 1 两局各占独立全新 sim 各 1 局。`pmset -g log` 自 2026-12-27 18:23 起至本轮结束（01:39–03:03）无 `Entering Sleep` 记录；4 批全部 attempt=1 一次通过、0 看门狗停滞。清理只按端口 `lsof -tiTCP:9732 -sTCP:LISTEN` kill，结束时 9732 无 LISTEN、无残留 `donkey_sim/dkcpp/caffeinate` 进程；9091 全程未触碰（结束时也无监听）。
+- **JSONL 落盘与字段核验**：共 **52 个 trace 文件 100% 通过完整性检查**（`trace_verify.ok=True`）：文件集合精确等于预期 `ep_<i>_seed_<seed>.jsonl`（每局一个新文件），行数逐文件等于 `GATE4_JSON.per_episode[i].steps`；每行均为完整可解析 JSON（无撕裂/截断尾行）、以 `\n` 结尾，含全部要求字段（`frame_id/steps/ep/seed/over/reason/cte/speed/forward_vel/steer/throttle/brake/speed_target/effective_target/x/y/z/gyro_z/active_node/lap` + `speed_governor/cte_guard/kp/ki/dt/guard_cte_threshold/guard_slope/guard_min_target`）；`steps` 为 1..N 连续整数，非终止行 `reason=""`，终止行 `reason` 与 `GATE4_JSON` 完全一致且 `over` 一致；`steer==act[0]`、实际 `throttle/brake`；`speed_governor=true, cte_guard=true, kp=1.0, ki=0.5, dt=0.02, guard_cte_threshold=1.2`；逐局 `min/mean(effective_target)` 与 `GATE4_JSON` 误差 <1e-9/<1e-6（证明记录的正是本局本步轨迹）。C++ 侧每行 `std::ofstream flush()`、局末显式 `close()`，驱动在整批 `dkcpp` 退出后从磁盘完整重读全部行再次确认落盘与关闭。
+- **遥测单位口径（读数前必须对齐）**：`TcpCarHandler.cs` 中 `speed/forward_vel`（`velocity/8`）和 `pos_x/y/z` 是 **1/8 缩放单位**，而 `cte` 是 `GetCrossTrackErr` 到当前/下一节点弦段的带符号垂距、**未除以 8 的原始世界距离**（`max_cte=2.5` 作用在该原始 `cte` 上），`x/y/z` 为缩放后坐标。因此单步 `|Δcte|` 可大于 `|Δx/z|`（例如末段 0.38s 内 `cte` 变 2.54 原始单位对应车实际移动 ~4.8 原始单位，与 `speed*8≈13.5` 原始单位/s 完全自洽），`gyro_z` 与 `cte` 坐标符号相反（正 `steer` 对应负 `gyro_z`，二者同向相关 `-0.85`）。
+
+#### 1) 精确失败复现（各自全新有窗 sim、各 1 局、未挑种子替代）——两粒均首跑复现
+
+| 项 | 8144（1.5 正式 8100 域原失败） | 8322（1.5 heldout 8300 域原失败） |
+|---|---|---|
+| 历史 2500 步基线 | 101 步死，`cte=-2.51`，`pos=(-1.00,0.65,7.28)` | 268 步死，`cte=-2.50`，`pos=(-2.24,0.67,4.59)` |
+| 本轮实测 | **102 步死（`crash=True, success=False, parked=False, lap=0`）**，`mean_speed=1.17258` | **300 步死（`crash=True, success=False, parked=False, lap=0`）**，`mean_speed=1.26287` |
+| 本轮终止 reason | `terminated(cte=-2.54 hit=none flipped=0 missed_ckpt=0 dq=0 stuck=0.00 lap=0 pos=(-1.02,0.65,7.27))` | `terminated(cte=-2.55 hit=none flipped=0 missed_ckpt=0 dq=0 stuck=0.00 lap=0 pos=(-2.22,0.67,4.29))` |
+| JSONL 行数 / 大小 / 最后行 | 102 行 / 51,734 B，末行 `steps=102, over=True`，与 `reason` 完整落盘 | 300 行 / 153,498 B，末行 `steps=300, over=True` |
+| 首次风险 `|cte|>1.2` | 第 **43** 步（`cte=+1.213`，`steer=-1.0`，`eff_target=1.5`），距终止 59 步 | 第 **43** 步（窗口 200 内起点即风险内；整局首次在第 43 步），距窗口末 199 步 |
+| 窗口 200 指标（`--failed-only --window 200`） | `sign_corr=-0.9412, pearson=-0.901, steer_zc=2, cte_zc=2, sat=0.9314, |cte|max=2.536, eff_min=0.8` | `sign_corr=-0.93, pearson=-0.9268, steer_zc=6, cte_zc=4(窗口200), sat=0.935, |cte|max=2.548, eff_min=0.8` |
+| 最后 20 帧摘要 | `mean_cte=-1.529, mean_abs_cte=1.529, |cte|max=2.536, mean_steer=+0.666, steer_zc=1, sat=0.85, mean_speed=1.641, min_eff=0.8, thr/brk=0.039/0.197` | `mean_cte=-1.732, |cte|max=2.548, mean_steer=+0.955, steer_zc=0, sat=0.95, mean_speed=1.367, min_eff=0.8, thr/brk=0.091/0.123` |
+| 关键补充时序 | 0.8 下限在第 **100** 步才首次触及，距终止仅 **3 步(60ms)**；出生 `cte@1=-1.085`（节点 91），轨迹段摆幅 `-1.09 → +1.89(s59) → -2.54(s102)`；首次风险解除（s74）后 40 步内 `speed` 从 1.217 回升到 **1.726**（+0.509 m/s 释放提速） | 0.8 下限在第 **298** 步才首次触及，距终止仅 **3 步(60ms)**；跨中线 **6** 次，行程段峰值 `-1.05 → +2.165(s64) → -2.316(s115) → +2.047(s171) → -1.444(s216) → +2.075(s253) → -2.548(s300)`；风险解除后最大提速 **+0.593 m/s** |
+
+两局复现的终止步数与终止坐标与历史高度接近（8144：102 vs 101 步；8322：300 vs 268 步，终点 `cte=-2.55` vs `-2.50`，`pos` 差 <0.3 缩放单位），仅存在正常 PhysX 级轨迹微差，**失败模式完全复现（纯负 CTE 越界、`hit=none/flipped=0/stuck=0/lap=0`）**，未使用任何替代种子。
+
+#### 2) 四类候选机制甄别（综合过零、饱和、风险时刻、末 20 帧与逐段行程，绝不只看 `cte-steer` 符号相关）
+
+- 单看 `sign_corr ≈ -0.93` 只能读出“`steer` 与 `cte` 反号”，结合坐标口径（正 `steer` 使 `cte` 上升）即 **`steer` 在朝中线反打（救车方向）**，不是“没打方向”，也不是“打反方向”。再与饱和、过零、行程段叠加得到明确归因：
+  - **持续横向偏差：排除**。4 起观测失败（8144/8322/8523/8607）在末 200 步窗口内 `cte` 过零 **2/4/5/4 次**，`bias_index=|mean_cte|/mean_|cte|` 仅 **0.074/0.041/0.084/0.025**（远小于纯单侧偏差接近 1 的特征）；末 20 帧的单侧 `mean_cte` 只是振荡的最后一个半波，不能当作持续偏置。
+  - **转向建立太晚：排除**。4 起在首次 `|cte|>1.2` 风险帧的 `steer` 全部已是 **±1.0 饱和**（达到饱和滞后 **0 步**），整段/窗口“转向与 `cte` 反号（朝中线救车）”帧占比 `recovery_steer_frac` 达 **0.967–0.971 / 0.940–0.945（全 4 局 94%–97%）**，`steer` 饱和比 **91%–93.5%**。转向既建得极早也几乎全程满舵，仍然越界。
+  - **过冲振荡（跨中线相位滞后振荡）——主因（4/4 全部命中）**：`steer` 呈饱和方波（±1 长平台），翻转次数（窗口 200 内 `steer_zc` 2–8 次）滞后于平滑摆动的 `cte` 极值；`steer[k]` 与未来 `cte[k+L]-cte[k]` 的相关随滞后 L 单调上升，在 **L=25–30 步（约 0.5–0.6s）** 达峰值 0.78–0.82——横向位置对转向呈双积分响应，近Bang-Bang 满舵修正产生固定相移。实测每轮摆幅不收敛甚至放大（8322：2.17→2.32→2.05→2.08→2.55；8523 出生在 `cte=-0.27` 的准中心位置，摆幅照样滚雪球：`-0.27 → +1.28 → -1.96 → +1.69 → +2.15 → -2.51`，半周期约 44–51 步 ≈ 1s/周期）。末 20 帧 `steer_zc` 低（0–1）且饱和高（0.85–1.0）是因为车正单向冲向边界救不回来，而非全程无换向。
+  - **守卫作用：已触发，但“减速时机太晚 + 回中线即释放提速”是叠加的失效放大因素（非触发缺失）**。4 局 `min_eff_target` 都到 **0.8**，证明守卫确实动作；但：① 0.8 下限首次触及距终止只有 **3 / 3 / 1 / 7 步（60 / 60 / 20 / 140ms）**，此时车仍带 1.07–1.43 m/s（缩放口径）前向速度，PI 积分与刹车刚起来（末 20 帧平均油门仅 0.02–0.12、平均刹车 0.10–0.20、刹车激活帧占比仅 11%–28%），纵向减速来不及在横向越界前落地；② 每次 `|cte|` 一落回 1.2 以下，`effective_target` 立即跳回 **1.5**，车尚在跨中线摆动中油门即回升，实测多次触发 **+0.14~+0.59 m/s** 的回摆提速浪涌（8144 +0.509、8322 +0.593、8523 +0.470、8607 +0.401/+0.333）。
+  - **赛道位置聚集**：4 起全部为负 CTE 越界，其中 **3 起（8322、8523、8607）死在同一几何点附近 `activeNode=114–115`、`pos≈(-2.22,0.67,4.1~4.3)`**，8144 死在 `activeNode=99` 的负 CTE 侧——同一振荡模态在固定弯段节点处被推向越界，而非随机位置散布。
+
+分析产物（`--failed-only --window 200` 与全量对照均已落盘）：
+- 分析 JSON/文本：`outputs/failtrace_run/repro_failed_w200.json`（及 `.txt`）、`long_failed_w200.json`（及 `.txt`）；未过滤对照 `repro_all_w200.json`、`repro_all_full.json`、`long_failed_full.json`。
+- SVG（纯标准库生成，已做 PNG 渲染肉眼核验排版无重叠）：`outputs/failtrace_run/svg_repro_failed_w200/`（8144、8322 各 1 个）、`svg_long_failed_w200/`（8523、8607 各 1 个）、`svg_repro_all_w200/`、`svg_repro_all_full/`、`svg_long_failed_full/`。
+- 深度逐段与相位/行程统计：`outputs/failtrace_run/mechanism_repro.json`、`mechanism_4failed.json`、`long_mechanism_report.json`。
+
+#### 3) 5000 步长时新种子（speed_target=1.5，每批全新有窗 sim，max_steps=5000）
+
+原始 `GATE4_JSON` 完整保留于 `outputs/failtrace_run/long_8500.log` 与 `long_8600.log`（各 1 行 `GATE4_JSON` 加末尾运行标记），另存纯 JSON `long_8500_GATE4_JSON.json`、`long_8600_GATE4_JSON.json`；50 个逐帧 JSONL 在 `outputs/failtrace_long_8500/` 与 `outputs/failtrace_long_8600/`。两批原始 `gate_pass` 均为 `true`（按内置 1.5 门计算，仅作记录，正式门未改）。
+
+| 批次 | n | success n (rate) [Wilson95] | crash n (rate) [Wilson95] | parked | mean_speed_all | mean_eff_target_all | laps | 终止原因分布 | 墙钟(s) |
+|---|---|---|---|---|---|---|---|---|---|
+| 8500×25 | 25 | 24 (96.0%) [0.8046, 0.9929] | 1 (4.0%) [0.0071, 0.1954] | 0 | 1.521976 | 1.49385 | 57 | 24 `max_steps`；1 `crash_cte_negative`（8523, 254 步, `cte=-2.51`, `hit=none`, `lap=0`） | 2469.0 |
+| 8600×25 | 25 | 24 (96.0%) [0.8046, 0.9929] | 1 (4.0%) [0.0071, 0.1954] | 0 | 1.523761 | 1.49420 | 56 | 24 `max_steps`；1 `crash_cte_negative`（8607, 530 步, `cte=-2.52`, `hit=none`, `lap=0`） | 2453.4 |
+| **合并** | **50** | **48 (96.0%) [0.8654, 0.9890]** | **2 (4.0%) [0.0110, 0.1346]** | **0** | **1.522869** | **1.49402** | **113** | **48 `max_steps` + 2 纯 CTE 越界（0 hit / 0 flipped / 0 stuck / 0 dq / 0 missed_ckpt / 0 parked）** | — |
+
+- **局内步数分布**：
+  - 8500×25：min 254 / median 5000 / mean 4810.16 / p10=p25=p75=p90=5000 / max 5000；桶：`0-99:0, 100-249:0, 250-499:1, 500-999:0, 1000-1999:0, 2000-4999:0, >=5000:24`。存活 24 局 `mean_speed` 范围 1.5177–1.5384（中位 1.5287），全局最小 1.3289 为失败局。
+  - 8600×25：min 530 / median 5000 / mean 4821.20 / p10=p25=p75=p90=5000 / max 5000；桶：`0-99:0, 100-249:0, 250-499:0, 500-999:1, 1000-1999:0, 2000-4999:0, >=5000:24`。存活 24 局 `mean_speed` 范围 1.5146–1.5390（中位 1.5294）。
+  - 合并 50 局：min 254 / median 5000 / mean 4815.7 / max 5000；桶 `<250:0, 250-499:1, 500-999:1, 1000-2499:0, 2500-4999:0, =5000:48`。**没有任何在 1000–4999 步之间的新增晚期失效**：撑过前 530 步的 48/48 局全部跑满 5000 步（Wilson95 `[0.9259, 1.0]`），说明 5000 步暴露的不是“长时漂移后渐坏”，而是“前几百步/首个弯段振荡能否收住”的存亡筛选。
+- 与历史 2500 步 1.5 基线对照：正式 74/75（crash 1/75 Wilson `[0.0024,0.0717]`）+ heldout 99/100（crash 1/100）合计 **173/175，crash 2/175 (1.14%, Wilson [0.0031, 0.0407])**。本轮 5000 步合并 crash 2/50 (4.0%) 点估计略高、Wilson `[0.011, 0.135]` 与其上限方向重叠，幅度与延长暴露时长及小样本方差相容，不夸大差异。
+- 失败 vs 存活逐帧对照（`long_mechanism_report.json`）：
+  - 失败 2 局（8523、8607）2/2 均为 `overshoot_oscillation` + 守卫触底时机滞后叠加（触底 0.8 距终止 1 步和 7 步），`major_excursions` 均跨越 `+/-` 两侧（4 次和 5 次大幅摆幅，峰值序列 8523 `-1.96/+1.69/+2.15/-2.51`、8607 `-2.20/+2.25/-2.52`）。
+  - 失败组 vs 存活组均值对比：|cte|>1.2 帧占比 **40.6% vs 1.14%**、|cte|>1.8 帧占比 **13.9% vs 0.11%**、steer 饱和比 **0.89 vs 0.33**、救车反号占比 **0.94 vs 0.62**、`cte` 每千步过零 **29.0 vs 16.3**、>1.5m 大幅摆幅次数 **4.5 vs 1.08**（且集中在 254–530 步内）、`min_eff_target` **0.8 vs 均值 1.26**、末 20 帧 `mean|cte|` **1.82 vs 0.44**。
+  - 反直觉但重要：**|cte|>1.2 几乎人人都会发生**（8500 批 25/25 局都越过 1.2、8600 批 24/25；48 个存活局里 **47 个**越过 1.2，存活局里 28/48 还有过 >1.5m 的大摆）。因此 1.2 触发本身不是失败前兆的区分器；真正的区分器是**是否形成跨中线、多周期不收敛的大摆幅驻留振荡**（风险帧占比 ~40% vs ~1%）。
+
+#### 4) 1.8 正式失败机制总结（结合 `outputs/speed18_eval` 75 局原始 GATE4_JSON 与本轮逐帧证据）
+
+- 1.8 正式测量（8100×50 + 8200×25）实测 **success 0/75 [0, 0.0487]、crash 75/75 [0.9513, 1]、parked 0、mean_speed 1.66051、laps 12**，75/75 全是 `hit=none/flipped=0/stuck=0` 的纯 CTE 越界（62 负 vs 13 正），终止步数中位 344（范围 80–1042）、63/75 首圈未完成。
+- 与本轮 1.5 逐帧证据拼合后，机制链条完整闭合：
+  1. **1.5 下转向模型本身就运行在一个弱阻尼/近临界振荡模态边缘**：1D 转向输出极易打满 ±1（失败局饱和 ~92%，存活局在 >1.2 风险段也频繁满舵），横向响应对转向有约 0.5–0.6s 的双积分滞后，单靠 `sign(cte)` 方向的大幅度转向会反复冲过中线（摆幅常态到 ±2.0–2.3 原始单位，而终止线在 ±2.5）。1.5 的 98.7%/99% 成功率很大程度上是靠守卫把速度压下来兜住这几次摆幅，并非转向本身已经能稳定阻尼振荡（8523 出生 `cte` 只有 -0.27 也能滚出 ±2.15 摆幅）。
+  2. **1.8 把守卫的减速垫整体抬薄了 0.3 m/s，使兜底的最低速在越界前根本够不到**：冻结公式 `eff=min(base, max(0.8, base-0.6*max(0,|cte|-1.2)))` 在 base=1.5 时于 `|cte|=2.3667` 触底 0.8（已在 1.5 局里显得太晚——触底距死仅 1–7 步）；在 base=1.8 时要到 **`|cte|=2.8667`** 才触底，越过了 2.5 终止线，故 1.8 **0/75 局触及 0.8 下限**，越界点目标仍有 **1.02 m/s**（`min_eff` 均值 1.042），风险带同 CTE 下目标恒比 1.5 高 0.3 m/s。
+  3. **实测速度抬升 → 摆幅过冲超出转向救车能力**：1.8 的平均油门由 0.248 升至 0.410、`mean_speed` 由 1.521 升至 **1.661 m/s**（仍低于目标 1.8 0.14），摆幅峰值段带着更高速度穿过中线与弯段（如 node 114–115 负 CTE 高发段），转向虽已反向满舵但横向相位滞后 + 速度释放叠加使摆幅不再被拉回，直接在首圈内以中位 344 步冲出 ±2.5。两域同塌（0%）证明是速度-守卫-转向耦合的系统性断点，不是个别种子或单侧几何坏点。
+
+#### 5) 下一步建议（严格单因子，本轮未执行、未改任何正式公式/门/训练配置）
+
+- **首选单因子实验（守卫减速斜率，其余常数与模型全冻结）**：只把 SPEEDGUARD 斜率 `0.6` 改为 `1.0`（`kGuardSlope` 单参数；`base_target`、`1.2` 触发阈值、`0.8` 下限、PI `kp=1.0/ki=0.5/dt=0.02`、模型、随机出生全部不变）。机理对症：让 `|cte|` 越过 1.2 后更早逼近 0.8 下限（base=1.5 时触底点从 `|cte|=2.367` 提前到 **1.90m**，给 PI 留出 ~0.2–0.4s 刹车提前量而非现在的 60ms）；同时若后续在 base=1.8 下测，`slope=1.0` 会把 2.5m 边界处目标从 1.02 压到 0.8 下限（2.2m 即触底），直接补上 1.8 缺掉的减速垫。
+  - **验证协议**：固定 A/B 同种子对照（新 `--trace` 单因子二进制编到独立路径，不改正式二进制），域用原正式 `8100×50 + 8200×25`（判据仍读原始三项 `success/crash/mean_speed`），并专门跟踪已知易摆局 `8144/8322/8523/8607` 与 `activeNode≈114–115` 弯段的摆幅峰值/风险帧占比是否收敛。预注册判据：失败局的 `steer` 饱和占比若不变但 `|cte|max` 峰值下降、`steps_from_eff_floor_to_end` 明显拉大、且合并 crash 率 Wilson CI 低于 1.5 基线（或不降 `mean_speed` 出带、不新增 parked）。
+- **排队第二假设（不与首选同时改，单独一轮 A/B）**：**守卫释放滞回**——触发阈值仍 1.2 不变，仅在 `|cte|` 回落到 `<0.6`（新增单一 `release_cte` 参数）后才把 `effective_target` 恢复为 `base_target`，专治逐帧实证的回中线途中 `eff_target` 跳回 1.5 引发的 +0.4~+0.59 m/s 提速浪涌。若首选 A 只降了峰值但仍存在周期驻留，第二轮单独测 B 即可分离两个效应的贡献。
+- 不建议方向：不要靠加大转向权重或换模型来“治 1.8”——逐帧证据显示转向已 94%–97% 在救车方向且 >91% 饱和，瓶颈在横向相位滞后下的速度-能量管理与减速时机，不在转向力度不足。
+
+#### 6) 原始路径与清理清单
+
+- 逐帧 trace 目录：`outputs/failtrace_8144/ep_0_seed_8144.jsonl`、`outputs/failtrace_8322/ep_0_seed_8322.jsonl`、`outputs/failtrace_long_8500/`（25 个）、`outputs/failtrace_long_8600/`（25 个）。
+- 原始 gate4 日志（含 `GATE4_JSON`）：`outputs/failtrace_run/repro_8144.log`、`repro_8322.log`、`long_8500.log`、`long_8600.log`；纯 JSON `*_GATE4_JSON.json`；逐批汇总 `*_summary.json`。
+- 总汇总/状态/驱动：`outputs/failtrace_run/summary.json`、`status.json`、`progress.log`、`driver_nohup.log`、`analyzer_manifest.json`、`run_failtrace.py`。
+- 分析脚本与测试（源码树，未 commit）：`src/cpp_client/fail_trace.hpp`、`src/cpp_client/main.cpp`、`src/failtrace_analyze.py`、`src/test_failtrace.py`；C++ 构建产物仅在 `/tmp`（`/tmp/dkcpp-trace-build/dkcpp`、`/tmp/dkcpp_failtrace_check`），单测 `python3 src/test_failtrace.py` 10/10 PASS。
+- 清理与边界：结束时 `lsof -iTCP:9732 -sTCP:LISTEN` 为空，`ps` 无残留 `donkey_sim/dkcpp/caffeinate`；9091 未触碰；`onnx`、`build_cpp/dkcpp`、`TcpCarHandler.cs` 前后 sha256 完全一致；未 commit/push，未改公式/模型/训练配置/正式门。

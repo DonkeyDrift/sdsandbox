@@ -277,3 +277,39 @@ python3 src/rl_eval.py --model outputs/rl_speedcmd_brake.zip --port <port> \
 约 **1.015**(A 1.015071 / B 1.015066,差 -0.000005 m/s);两臂 `hit/flipped/stuck` 及横向越界/dq 终止全 0,
 无新型失效。低速段 |cte| 很少超过 1.2m 阈值,守卫几乎不触发,与对照轨迹基本重合。本轮低速 C++ 二进制
 已包含 staged `forward_vel` 语义(与当前 gate2/遥测对齐逻辑一致)。
+
+## FAILTRACE 逐帧诊断记录(仅 gate4,默认关)
+
+`--trace <dir>` **只对 gate4 生效**(用于 gate1/2/3/5 会在连接前直接报错退出),不配时 `run_episode`
+的 trace 参数为 `nullptr`,控制/推理/遥测/步进逻辑完全不变。开启后每局写一个新文件
+`<dir>/ep_<e>_seed_<seed>.jsonl`(目录自动创建,`std::ofstream` 每行 `flush()`,局末 `close()`)。
+
+- 每行字段:`frame_id/steps/ep/seed/over/reason/cte/speed/forward_vel/steer/throttle/brake/speed_target/
+  effective_target/x/y/z/gyro_z/active_node/lap`,以及 governor 配置与常量
+  `speed_governor/cte_guard/kp/ki/dt/guard_cte_threshold(1.2)/guard_slope(0.6)/guard_min_target(0.8)`。
+- `steer` 是模型原始 `act[0]`(未经 PI/守卫改动);`throttle/brake` 是本步实际发出的值。
+- 时序口径:每步先算动作并 `send_control`,再收下一帧遥测更新 `st`;JSONL 里 `cte/speed/gyro_z/
+  active_node/frame_id` 等状态字段取自该次更新后的 `st`(`gyro_z` 直接来自遥测 `gyro_z`,
+  `active_node` 来自遥测 `activeNode`),动作字段是本步发出的动作。
+- `reason`:未终止行为 `""`;`st.over` 终止行是本局完整的 `terminated(cte=... hit=... flipped=...
+  missed_ckpt=... dq=... stuck=... lap=... pos=(...))`;跑满 `max_steps` 的最后一行是 `"max_steps"`。
+
+离线分析与画图(`src/failtrace_analyze.py`,纯标准库):
+
+```bash
+# 只分析失败局、每局末尾 200 步窗口,并生成 SVG 时序图(多局自动按 ep/seed 分文件)
+python3 src/failtrace_analyze.py outputs/failtrace_8144 --failed-only --window 200 \
+  --svg outputs/failtrace_8144/svg
+# 指定 steps 闭区间窗口 / JSON 汇总
+python3 src/failtrace_analyze.py outputs/failtrace_8144 --start-step 400 --end-step 700 --json
+```
+
+离线测试:`python3 src/test_failtrace.py`(合成 JSONL + C++ 接线/schema 契约检查,不启动 sim)。
+后续在独立 sim 端口实测示例(注意与在跑评测端口隔离;若改 `build_cpp` 外路径构建可避免覆盖他人二进制):
+
+```bash
+# 构建示例:cmake -S src/cpp_client -B /tmp/dkcpp-trace-build && cmake --build /tmp/dkcpp-trace-build -j
+build_cpp/dkcpp gate4 --port <独立端口> --ctl-step 20 --onnx outputs/rl_export/speedcmd_brake.onnx \
+  --speed-governor --cte-guard --speed-target 1.8 --obs-inflight \
+  --seed-base 8144 --episodes 25 --max-steps 2500 --trace outputs/failtrace_8144
+```

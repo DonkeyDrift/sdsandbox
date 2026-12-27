@@ -2,7 +2,7 @@
 //   dkcpp gate1  --port 9301 --ctl-step 20           骨架探针
 //   dkcpp gate2  --jsonl outputs/cpp_replay.jsonl --onnx m.onnx   一致性回放
 //   dkcpp gate3  --port 9301 --ctl-step 10 --seconds 60 --onnx m.onnx [--policy sine]
-//   dkcpp gate4  --port 9301 --onnx m.onnx --ctl-step 20 --episodes 10 --seed-base 8100 [--speed-target 1.5]
+//   dkcpp gate4  --port 9301 --onnx m.onnx --ctl-step 20 --episodes 10 --seed-base 8100 [--speed-target 1.5] [--trace <dir>]
 //   dkcpp gate5  --port 9301 --onnx m.onnx --ctl-step 10 --seconds 600
 #include <algorithm>
 #include <array>
@@ -13,6 +13,7 @@
 #include <deque>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <numeric>
 #include <sstream>
 #include <string>
@@ -25,6 +26,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "fail_trace.hpp"
 #include "obs.hpp"
 #include "policy.hpp"
 #include "sim_client.hpp"
@@ -155,6 +157,7 @@ struct Args {
     double gov_kp = 1.0;
     double gov_ki = 0.5;
     double gov_dt = 0.02;
+    std::string trace;  // FAILTRACE:仅 gate4,非空时每局写 <trace>/ep_<e>_seed_<seed>.jsonl
 };
 
 static Args parse_args(int argc, char** argv) {
@@ -178,6 +181,7 @@ static Args parse_args(int argc, char** argv) {
         else if (k == "--gov-kp") a.gov_kp = std::stod(next());
         else if (k == "--gov-ki") a.gov_ki = std::stod(next());
         else if (k == "--gov-dt") a.gov_dt = std::stod(next());
+        else if (k == "--trace") a.trace = next();
         else throw std::runtime_error("unknown arg: " + k);
     }
     if (a.has_speed_target && a.speed_target <= 0.0)
@@ -274,6 +278,10 @@ struct SpeedGovernor {
     double kp = 1.0;
     double ki = 0.5;
     double dt = 0.02;
+    static constexpr double kGuardCteThreshold = 1.2;
+    static constexpr double kGuardSlope = 0.6;
+    static constexpr double kGuardMinTarget = 0.8;
+
     bool cte_guard = false;
     double effective_target = 1.5;
     double integral = 0.0;
@@ -282,7 +290,7 @@ struct SpeedGovernor {
 
     std::array<double, 2> update(double forward_vel, double cte = 0.0) {
         if (cte_guard) {
-            effective_target = std::min(target, std::max(0.8, target - 0.6 * std::max(0.0, std::fabs(cte) - 1.2)));
+            effective_target = std::min(target, std::max(kGuardMinTarget, target - kGuardSlope * std::max(0.0, std::fabs(cte) - kGuardCteThreshold)));
         } else {
             effective_target = target;
         }
@@ -488,7 +496,8 @@ struct EpResult {
 };
 
 static EpResult run_episode(dk::SimClient& c, dk::Policy& policy, dk::ObsState& st, long seed,
-                            double lateral, int max_steps, SpeedGovernor* gov = nullptr) {
+                            double lateral, int max_steps, SpeedGovernor* gov = nullptr,
+                            dk::FailTraceWriter* trace = nullptr, int ep_index = 0) {
     send_reset(c, seed, lateral);
     drain(c, 1.0);
     st.clear_episode();
@@ -497,6 +506,19 @@ static EpResult run_episode(dk::SimClient& c, dk::Policy& policy, dk::ObsState& 
     auto obs = st.obs_vector();
     EpResult out;
     out.reason = "max_steps";
+    dk::TraceGovConfig tcfg;
+    tcfg.speed_governor = gov != nullptr;
+    tcfg.cte_guard = gov != nullptr && gov->cte_guard;
+    tcfg.target = gov != nullptr ? gov->target : st.speed_target;
+    if (gov != nullptr) {
+        tcfg.kp = gov->kp;
+        tcfg.ki = gov->ki;
+        tcfg.dt = gov->dt;
+    }
+    tcfg.guard_cte_threshold = SpeedGovernor::kGuardCteThreshold;
+    tcfg.guard_slope = SpeedGovernor::kGuardSlope;
+    tcfg.guard_min_target = SpeedGovernor::kGuardMinTarget;
+    if (trace != nullptr) trace->open_episode(ep_index, seed);
     while (out.steps < max_steps) {
         auto act = policy.infer(obs);
         if (act.empty()) throw std::runtime_error("policy returned empty action");
@@ -534,9 +556,17 @@ static EpResult run_episode(dk::SimClient& c, dk::Policy& policy, dk::ObsState& 
                << " stuck=" << st.stuck_time << " lap=" << st.lap << " pos=(" << st.x << ","
                << st.y << "," << st.z << "))";
             out.reason = os.str();
-            break;
         }
+        if (trace != nullptr) {
+            tcfg.effective_target = gov != nullptr ? gov->effective_target : st.speed_target;
+            const std::string reason_line = done ? out.reason
+                : (out.steps >= max_steps ? std::string("max_steps") : std::string());
+            trace->write_step(out.steps, st, static_cast<double>(act[0]), throttle, brake,
+                              tcfg, reason_line);
+        }
+        if (done) break;
     }
+    if (trace != nullptr) trace->close();
     out.missed_checkpoint = st.missed_checkpoint;
     out.dq = st.dq;
     out.aborted = st.aborted;
@@ -583,11 +613,17 @@ static int gate4(const Args& a) {
         std::cout << "[gate4] WARNING: 1D model without --speed-governor -> throttle=0 brake=0 "
                      "(probe only, not for driving acceptance)\n";
     }
+    std::unique_ptr<dk::FailTraceWriter> trace_writer;
+    if (!a.trace.empty()) {
+        trace_writer = std::make_unique<dk::FailTraceWriter>(a.trace);
+        std::cout << "[gate4] failtrace dir=" << a.trace << "\n";
+    }
     std::vector<EpResult> eps;
     json per_ep = json::array();
     long seed = a.seed_base;
     for (int e = 0; e < a.episodes; ++e, ++seed) {
-        EpResult r = run_episode(c, policy, st, seed, lats[e], a.max_steps, gov_ptr);
+        EpResult r = run_episode(c, policy, st, seed, lats[e], a.max_steps, gov_ptr,
+                                 trace_writer.get(), e);
         per_ep.push_back({
             {"ep", e}, {"seed", seed}, {"reward", r.reward}, {"steps", r.steps},
             {"speed_sum", r.speed_sum}, {"mean_speed", r.mean_speed},
@@ -734,6 +770,8 @@ int main(int argc, char** argv) {
             if (!a.speed_governor)
                 throw std::runtime_error("--cte-guard requires --speed-governor");
         }
+        if (!a.trace.empty() && mode != "gate4")
+            throw std::runtime_error("--trace is only effective for gate4");
         if (mode == "gate1") return gate1(a);
         if (mode == "gate2") return gate2(a);
         if (mode == "gate3") return gate3(a);
