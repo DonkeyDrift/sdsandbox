@@ -184,7 +184,7 @@ class ExportSpecTests(unittest.TestCase):
                 return np.zeros(self.observation_space.shape, dtype=np.float32), 0.0, False, False, {}
 
         with tempfile.TemporaryDirectory() as td:
-            for obs_dim, act_dim in [(8, 2), (9, 2), (12, 2), (13, 3)]:
+            for obs_dim, act_dim in [(8, 2), (9, 2), (12, 2), (13, 3), (13, 1)]:
                 ppo = PPO("MlpPolicy", _E(obs_dim, act_dim), n_steps=8, batch_size=8, verbose=0)
                 mp = os.path.join(td, "m_%d_%d.zip" % (obs_dim, act_dim))
                 op = os.path.join(td, "m_%d_%d.onnx" % (obs_dim, act_dim))

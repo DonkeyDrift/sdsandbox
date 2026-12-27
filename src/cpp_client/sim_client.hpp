@@ -7,6 +7,8 @@
 #include <deque>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -71,13 +73,25 @@ public:
         return nlohmann::json::parse(next_json_text(), nullptr, false);
     }
 
-    // 阻塞等到下一条 telemetry 帧(期间忽略 car_loaded 等)。
+    // 阻塞等到下一条 telemetry 帧;期间遇到的非遥测消息按到达顺序入队,不再静默丢弃
+    // (missed_checkpoint/DQ/aborted 若丢弃会把已终止局误判为存活成功)。消费方须在
+    // 对当前 telemetry 调 st.on_telemetry 之前先 drain take_non_telemetry() 按序喂给 st。
     nlohmann::json next_telemetry() {
         for (;;) {
             nlohmann::json j = next_json();
             if (j.is_discarded()) continue;
             if (j.value("msg_type", "") == "telemetry") return j;
+            non_telemetry_.push_back(std::move(j));
         }
+    }
+
+    std::vector<nlohmann::json> take_non_telemetry() {
+        std::vector<nlohmann::json> out;
+        while (!non_telemetry_.empty()) {
+            out.push_back(std::move(non_telemetry_.front()));
+            non_telemetry_.pop_front();
+        }
+        return out;
     }
 
     int fd() const { return fd_; }
@@ -110,6 +124,7 @@ private:
     int fd_ = -1;
     std::string pending_;            // 未切分的残余字节
     std::deque<std::string> queue_;  // 已切出的完整对象
+    std::deque<nlohmann::json> non_telemetry_;  // next_telemetry 攒下的事件,按到达顺序
 };
 
 }  // namespace dk

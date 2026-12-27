@@ -2023,3 +2023,104 @@ mycar 环路(donkeycar 部署栈) **无 cte 终止**——车可越界再回,不
 - **低速回归：PASS**。预定义判据①合并 `crash_all` 增幅 = 0.0% − 0.0% = **0.00 个百分点 ≤ 5pp**（分域也均 0pp）；判据②新型失效：hit（`hit!="none"`）、flipped、stuck（`stuck_time>2.5s`）计数 A/B 在两域及合并**全部为 0**（A0/B0），不存在「A 没有而 B 反复出现（或任何出现）」的 hit/flipped/stuck 失效，也没有横向越界（cte）终止。`success` 仅如实报告（A 0.9867、B 1.0），不作低速硬判。
 - **`parked` / `success` 在 target=1.0 的口径局限**：C++ `run_episode` 里 `parked = (mean_speed < 1.0)`（JSON `park_epsilon=1.0`），即「整局平均速度是否低于 1.0 m/s」，而非物理静止判据。target=1.0 时该阈值恰好等于目标速度：A 唯一被判 parked（也是唯一 success=false）的局是 seed=8103 ep3，跑满 2500 步、`lap=1`、`mean_speed=0.996959`（仅比阈值低 0.003 m/s）、`lowspeed_frac=0.002`（仅约 5/2500 帧近零速），全程在正常行驶而非停车。因此低速回归不以 parked/success 硬判，而看 crash、hit/flipped/stuck 实测分布与 mean_speed/laps/lowspeed_frac。
 - 收尾核查：4 批自起 sim 均已按 9732 端口清理；复核 9732 与 9091 均无 LISTEN，`ps` 无残留 `donkey_sim`/`dkcpp`/`rl_train`/`rl_eval`/`run_lowspeed` 进程。
+
+
+## [ROBUST] SPEEDGOV 基线鲁棒性审计（8300/8400 新种子域 + 8100/8200 复跑方差，2026-12-27）
+
+### 口径、隔离与中断恢复留痕
+- 配置固定：ONNX `outputs/rl_export/speedcmd_brake.onnx`（sha256 `c92d540f...8369d1e` 前后不变），C++ `build_cpp/dkcpp gate4 --port 9732 --ctl-step 20 --speed-governor --gov-kp 1.0 --gov-ki 0.5 --gov-dt 0.02 --speed-target 1.5 --obs-inflight --max-steps 2500`（`dkcpp` sha256 `7e25901e...09ebfe3`、app 可执行文件 mtime 均为评测前原值，全程无二进制漂移）。
+- 每批全新有窗 sim `build/donkey_sim.app/Contents/MacOS/donkey_sim --rl --port 9732`（无 headless/batchmode），严格串行，批间按 `lsof -nP -tiTCP:9732 -sTCP:LISTEN` 清理；9091 全程未连接/未触碰；无并发训练/评测。所有 `GATE4_JSON` 均通过完整性核验（`per_episode` 数=n、seed 逐一连续等于 `seed_base+i`、`kp/ki/dt=1.0/0.5/0.02`）。Wilson95 z=1.959964。注意内置 `gate_pass` 仍是旧门（success>=0.80/crash<=0.20/speed 1.35–1.65），本审计全部重新按原始字段与新目标（success>=95%、crash<=5%、mean_speed∈[1.45,1.60]）判定。
+- **中断留痕（未拼接半批、未重跑已完成新域）**：原后台驱动在 11:35:48 启动，8300×50（12:16:47 完成 exit=0）与 8400×50（12:57:35 完成 exit=0）完整落盘，未重跑。8100×50_repeat（12:57:35 起跑）在 13:35:19 被宿主后台任务 2h 硬超时连带 SIGTERM 中断（exit=143，半批备份 `outputs/robust_eval/aborted_8100x50_repeat_host_timeout.log`）；宿主杀掉包装器后存活子 shell 自动启动的 8200×25_repeat 跑了 14s 即被本审计主动停掉（备份 `aborted_8200x25_repeat_interrupted.log`）。随后用脱离会话计时器的 `nohup` 驱动从 `seed_base` 全新 sim **整批完整重跑两批 repeat**：8100×50_repeat（13:35:57–14:17:57，exit=0，sim PID 10844）、8200×25_repeat（14:17:57–14:39:27，exit=0，sim PID 24169）。
+
+### 结果（解析 `GATE4_JSON`；speed=`mean_speed_all` 即逐局均值）
+
+| 批次 / 域 | n | success（Wilson95） | crash（Wilson95） | parked（Wilson95） | mean_speed | laps（/局） | 新目标(>=95/<=5/[1.45,1.60]) |
+|---|---:|---|---|---|---:|---:|---|
+| 8300×50 `robust_eval/gov_1.5_8300x50.log` | 50 | 0.94 (47/50) [0.8378, 0.9794] | 0.06 (3/50) [0.0206, 0.1622] | 0.0 [0.0, 0.0713] | 1.523460 | 56 (1.12) | **FAIL**（success/crash） |
+| 8400×50 `robust_eval/gov_1.5_8400x50.log` | 50 | 0.94 (47/50) [0.8378, 0.9794] | 0.06 (3/50) [0.0206, 0.1622] | 0.0 [0.0, 0.0713] | 1.522456 | 54 (1.08) | **FAIL**（success/crash） |
+| **新种子合并 8300+8400** | **100** | **0.94 (94/100) [0.8752, 0.9722]** | **0.06 (6/100) [0.0278, 0.1248]** | **0.0 [0.0, 0.0370]** | **1.522958** | **110 (1.10)** | **FAIL** |
+| 8100×50_repeat `gov_1.5_8100x50_repeat.log` | 50 | 0.98 (49/50) [0.8950, 0.9965] | 0.02 (1/50) [0.0035, 0.1050] | 0.0 [0.0, 0.0713] | 1.521477 | 59 (1.18) | PASS（点估计） |
+| 8200×25_repeat `gov_1.5_8200x25_repeat.log` | 25 | 1.00 (25/25) [0.8668, 1.0] | 0.0 (0/25) [0.0, 0.1332] | 0.0 [0.0, 0.1332] | 1.528653 | 28 (1.12) | PASS（点估计） |
+| **repeat 合并 8100+8200** | **75** | **0.98667 (74/75) [0.9283, 0.9976]** | **0.01333 (1/75) [0.0024, 0.0717]** | **0.0 [0.0, 0.0487]** | **1.523869** | **87 (1.16)** | **PASS（点估计）** |
+| 原跑 8100+8200（既有参照） | 75 | 0.94667 (71/75) [0.8707, 0.9791] | 0.05333 (4/75) [0.0209, 0.1293] | 0.0 [0.0, 0.0487] | 1.523383 | 84 (1.12) | FAIL（差 1 局：需 72/75） |
+| **本轮 4 批合并（2 新域+2 repeat）** | **175** | **0.96 (168/175) [0.9197, 0.9805]** | **0.04 (7/175) [0.0195, 0.0803]** | **0.0 [0.0, 0.0215]** | **1.523348** | **197 (1.126)** | **PASS（仅点估计）** |
+| 含原跑全部 6 次运行 | 250 | 0.956 (239/250) [0.9229, 0.9753] | 0.044 (11/250) [0.0247, 0.0771] | 0.0 [0.0, 0.0151] | 1.523359 | 281 | 点估计 PASS，CI 未收紧 |
+
+- 与既有参照（success 94.67% / crash 5.33% / mean 1.52338 / laps 84）相比：新种子 100 局合并 success **−0.67pp**（94.00%）、crash **+0.67pp**（6.00%）、mean_speed **−0.000425**（1.522958，几乎不变且紧贴 1.5 目标）、laps 总数 110（局均 1.10 vs 1.12，相当）。mean_speed 跨所有批次/合并稳定于 **1.52148–1.52865**，稳稳落在 [1.45, 1.60]。
+
+### 复跑方差（同 seed_base、不同新 sim 实例）
+- 8100 域：原 96%/4%/1.524118/laps 58 → repeat **98%/2%/1.521477/laps 59**（success +2.0pp，crash −2.0pp）。同种子步数完全相同的仅 47/50 局，同种子平均步数绝对差 137.0；结果翻转 3 个：8100（原 239 步败→repeat 2500 步存活）、8142（320→2500）转活，8144（原 2500 存活→91 步败）转败。
+- 8200 域：原 92%/8%/1.521912/laps 26 → repeat **100%/0%/1.528653/laps 28**（success +8.0pp，crash −8.0pp）。同种子结果翻转 2 个：8209（328→2500）、8211（223→2500）均转活，0 个新败。
+- 合并 75 局 repeat − 原跑：success **+4.0pp**、crash **−4.0pp**、mean_speed **+0.000486**、laps **+3**。**原跑 4 个失败种子（8100/8142/8209/8211）在 repeat 中无一复败（交集为空）**，而 repeat 唯一失败 8144 在原跑满步存活——失败种子集合高度受 PhysX/时序随机性支配，单跑 75 局的 94.67% 不能当成固定种子难度下限。
+
+### 全部失败清单与聚类（仍是 cte 负号 + 首圈未完成段，双空间热点）
+- **新种子 6 个失败**（全部 `parked=false`、`crash=true`）：
+  - seed **8318**，steps=**435**，`mean_speed=1.4708`，`terminated(cte=-2.51 hit=none flipped=0 stuck=0.00 lap=0 pos=(-2.24,0.66,4.64))`
+  - seed **8333**，steps=**789**，`mean_speed=1.4957`，`terminated(cte=-2.51 hit=none flipped=0 stuck=0.00 lap=0 pos=(-2.24,0.66,4.72))`
+  - seed **8343**，steps=**163**，`mean_speed=1.3789`，`terminated(cte=-2.55 hit=none flipped=0 stuck=0.00 lap=0 pos=(-0.60,0.65,7.47))`
+  - seed **8408**，steps=**399**，`mean_speed=1.4675`，`terminated(cte=-2.57 hit=none flipped=0 stuck=0.00 lap=0 pos=(-2.21,0.67,4.43))`
+  - seed **8410**，steps=**161**，`mean_speed=1.3774`，`terminated(cte=-2.54 hit=none flipped=0 stuck=0.00 lap=0 pos=(-0.60,0.65,7.47))`
+  - seed **8433**，steps=**265**，`mean_speed=1.4413`，`terminated(cte=-2.53 hit=none flipped=0 stuck=0.00 lap=0 pos=(-2.23,0.67,4.54))`
+- **repeat 唯一失败**：seed **8144**（8100 域），steps=**91**，`mean_speed=1.2252`，`terminated(cte=-2.52 hit=none flipped=0 stuck=0.00 lap=0 pos=(-0.91,0.65,7.33))`。8200×25_repeat 0 失败。
+- 原跑参照 4 个失败（用于合并聚类）：8100（steps 239，cte=-2.53，pos=(-2.39,0.71,3.42)）、8142（320，cte=-2.57，pos=(-2.27,0.66,4.98)）、8209（328，cte=-2.60，pos=(-2.22,0.67,4.55)）、8211（223，cte=-2.58，pos=(-2.23,0.67,4.60)）。
+- **聚类结论（全部 6 次运行 11/11 失败一致）**：
+  1. **100% 为负 CTE 越界**：cte ∈ [−2.60, −2.51]（负号侧 ±2.5 界），正 CTE 0 个；`hit=none`、`flipped=0`、`stuck=0.00` 11/11，不是撞障/翻车/卡死，而是行驶中横向偏出（失败局均速仍 1.225–1.496 m/s，非低速/停车）。
+  2. **100% 在首圈未完成段（`lap=0`）**：11/11 局 lap=0；steps 范围 91–789，其中 <500 步 10/11（新种子 5/6 <500，6/6 <1000；唯一偏晚的 8333 在 789 步仍未完成首圈）。相对原跑 223–328 步，新域步数分布更宽、最早 91 步、最晚到 789 步，但“首圈未完成即负 CTE 越界”的结构完全没变。
+  3. **两个固定空间热点高度集中**：热点 A `x≈-2.21~-2.39, z≈3.42~4.98`（起终点附近路段）占 **8/11**（新种子 4/6：8318/8333/8408/8433）；热点 B `x≈-0.60~-0.91, z≈7.33~7.47` 占 **3/11**（新种子 2/6：8343/8410，加 repeat 的 8144；x 略左移到 -0.91、z 同为 7.33–7.47 属同一弯角簇）。
+
+### 对新目标（success>=95% / crash<=5% / mean_speed∈[1.45,1.60]）的裁决
+- **结论：部分支持——速度带完全支持，成功率/撞车率作为“鲁棒基线已稳定达标”的目标不支持（新种子域点估计即 FAIL）。**
+  - `mean_speed∈[1.45,1.60]`：所有分域、repeat 合并、新域合并全部 PASS 且裕度大（1.5215–1.5287），PI governor 的纵向控速跨种子域稳健。
+  - `success>=95% & crash<=5%`：预注册外的新种子 held-out 域 8300、8400 各自与合并均只有 **94% / 6%**，直接不满足；repeat 合并（98.67%/1.33%）及本轮 175 局合并（96%/4%）虽过点估计门，但 175 局 Wilson95 仍宽达 success [91.97%, 98.05%]、crash [1.95%, 8.03%]，且 repeat 的提升来自失败种子不复现的随机性。要把新目标当稳定承诺，需把失败率再压一个量级（重点治上述两个首圈负 CTE 热点与起步扰动下的左偏越界），而非依赖同域重抽运气。
+- 产物：`outputs/robust_eval/summary.json`（含分域/合并原始精确值、Wilson95、全部失败 parsed 字段、repeat 逐种子翻转、聚类与中断说明）；4 批完整日志与 sim stdout 均在 `outputs/robust_eval/`。
+- 收尾核查：9732 与 9091 均无 LISTEN，`ps` 无残留 `donkey_sim`/`dkcpp`/`rl_train.py`/`rl_eval.py`；未 commit/push、未改代码/模型、未触碰 `TcpCarHandler.cs`（其工作区修改及同期主任务对 `src/cpp_client/*` 等源码的修改均非本子任务所为，且 `dkcpp` 二进制未变）。
+
+## [STEERGOV] 实跑前真实单机探针（2026-12-27，9732 审计结束后执行）
+
+### 边界与前置
+- 执行窗口：9732 审计已结束。启动前只读核查端口 `9730/9731/9732/9760–9763/9780–9783` 均无 LISTEN，无残留 `donkey_sim/dkcpp/rl_train.py` 进程；全程显式指定端口，**未连接/未触碰 9091**。
+- `gym_donkeycar` 导入核实：`/Users/hwp/Dev/DKC/GymDonkeyCar/gym_donkeycar/__init__.py`（当前 fork，运行命令另显式 `PYTHONPATH=/Users/hwp/Dev/DKC/GymDonkeyCar:src`）。
+- C++ 重编译：`build_cpp/dkcpp` 从 `7e25901ea4112bc28603b7153a1e93dc13d8bf15a10a54d4423ec4cc309ebfe3` 更新为 **`d0fc132871d72809a08fd4a3fab361a268bf15b3727b5621b9456ddf22f8115a`**（含 staged forward_vel、missed/DQ 事件队列与 gate2 1D+PI 回放支持）。
+- 边界：未 commit/push、未改 `TcpCarHandler.cs`、未启动长训（仅下述各 4096 步烟训）。烟训模型不是正式预注册模型，正式 1M 配方与 `docs/advanced/steergov_prereg.md` 保持不变。
+
+### 1. 1D+PI 真实录制 + 新 gate2（9731 有窗 sim，全新实例）
+- 录制命令参数：`inflight_record.py --port 9731 --model outputs/rl_steergov_init.zip --steer-governor --speed-target 1.5 --enable-brake --steps 320 --episodes 2 --seed 8100`。
+  - `rl_steergov_init.zip` sha256 `df127923cda8b66da8414c8308209227fc8ff585506c39cc7709c9fe75b39137`（本次未重跑手术）；ONNX `outputs/rl_export/rl_steergov_init.onnx` sha256 `a955a05f03056cd635c78417eb75fff58bbe3a774f748b62ff15e034a5282755`。
+  - 两局均满步（`ep0/ep1 done=False steps=320`），共 **642 帧**，每行 `obs=13`、`action=1`（原始模型 steer，范围 [-1,1]）；`obs.inflight` 油门 min=0、max=1、mean=0.31477、非零帧占 **97.20%**。
+- 回放：`dkcpp gate2 --onnx .../rl_steergov_init.onnx --jsonl .../replay_1d_pi.jsonl --speed-governor --speed-target 1.5`：
+  - **`max_obs_diff=0`（fails=0）**、**`max_act_diff=5.96046e-07`（<1e-4，fails=0）**，verdict **PASS**（exit 0）。
+  - 证明当前帧 staged `forward_vel` 驱动的 PI throttle 与 obs inflight 段逐帧对齐（obs diff=0），1D steer 推断一致。
+- 证据：`outputs/steergov_probe/{record_1d_pi.log,gate2_1d_pi.log,replay_1d_pi.jsonl,sim9731_1d_stdout.log,player_1d_sim.log}`。
+
+### 2. 当前 fork 重录旧 3D + 默认 gate2 回归（9731 新起有窗实例）
+- 录制：`inflight_record.py --model outputs/rl_speedcmd_brake.zip --enable-brake --speed-target 1.5 --steps 300 --episodes 2 --seed 8100`（不带 `--steer-governor`）。
+  - 源模型 sha256 `578657cabab990b5006cfd18af0d9e6d9bb02a58420442769bcc673d38e4b81e`；ONNX `outputs/rl_export/speedcmd_brake.onnx` sha256 `c92d540fdc7e12bdb0a355f6f4a79b8c46765c16889e407f34c58b886c369d1e`。
+  - 两局均 `done=False steps=300`，共 **602 帧**（当前 fork 新录，未使用 rebase 前旧 `replay_brake.jsonl`）；brake 非零占 **61.30%**（mean=0.52074、max=1.0）。
+- 默认 `dkcpp gate2`（无 `--speed-governor`）：**`max_obs_diff=0`（fails=0）**、**`max_act_diff=1.01328e-06`（fails=0）**，verdict **PASS**（exit 0），默认 3D 路径无回归。
+- 证据：`outputs/steergov_probe/{record_3d_brake.log,gate2_3d_brake.log,replay_3d_brake.jsonl}`。
+
+### 3. `rl_smoke_test.py`（9730 有窗全新实例）
+- `python3 src/rl_smoke_test.py --host 127.0.0.1 --port 9730`（显式 9730，不用默认 9091）：**`24/24 checks passed`**（exit 0）。
+- 覆盖 a/b/c/d/f/e/h/i/g 全组：time_scale=2 ratio=1.97、节点出生与确定性（delta=0.00016 / 同步 delta=0.00000）、deadman 1.20s 刹停、同步 5 control 对应 5 帧、无图模式与恢复 JPG 解码均 PASS。
+- 证据：`outputs/steergov_probe/{smoke9730.log,smoke9730_sim_stdout.log,smoke9730_player.log}`；sim 已按端口清理。
+
+### 4. A / B 单环境 4096 步真实 PPO 烟训（串行，非正式长训）
+- 公共参数：`--steer-governor --speed-targets 1.0 1.5 1.8 --speed-track-reward --action-delay 1 --action-jitter 3 --obs-inflight --sync --envs 1 --eval-envs 0 --train-time-limit 500 --steps 4096`（另 `train_time_limit` 已在 wrapper 内侧）。
+- **A**：`--resume outputs/rl_steergov_init.zip --lr 1e-4 --seed 1 --port-base 9760` → exit 0（墙钟约 21.5s，sim 训练 fps 约 370，8 个 rollout 到 `total_timesteps=4096`），保存 `outputs/steergov_probe/A.zip`（sha256 见下）。
+  - 启动日志：`resumed from outputs/rl_steergov_init.zip lr=0.0001`，wrapper 实测打印 `speed_governor=on kp=1 ki=0.5 dt=0.05 action_shape=(1,)`；全部 rollout 表 `learning_rate=0.0001`。
+  - 尾窗 `[SPEEDCMD] step=4096 mean_speed=1.0309 ... eps=28 ep_len=141.0 targets={1:3348,1.5:402,1.8:346} tgt_switches=18`：三种目标均被抽样、跨 reset 发生目标切换。
+- **B**：从头 `--lr 3e-4 --seed 1 --port-base 9780`（无 `--resume`）→ exit 0（约 21.7s，fps 约 365，到 `total_timesteps=4096`），保存 `outputs/steergov_probe/B.zip`。
+  - 日志同样确认 `kp=1 ki=0.5 dt=0.05 action_shape=(1,)` 与各 rollout `learning_rate=0.0003`；尾窗 `targets={1:1728,1.5:1201,1.8:1167} tgt_switches=70`。
+- 离线重载核验（`outputs/steergov_probe/model_check.json`）：
+  - 两臂 `obs_shape=[13], act_shape=[1], low=[-1], high=[1]`，`predict` 形状 `(1,)` 且值域 [-1,1]；`seed=1`（且 zip `data.seed=1`）；`num_timesteps=4096`、`_n_updates=80`；optimizer 有 13 个非空 Adam state（step 计数已到 320），证明真实 PPO 更新。
+  - A `learning_rate/lr_schedule(1.0)/optimizer.param_groups lr` 三者均精确为 `1e-4`，且相对 init 模型 **13/13 参数张量发生变化**（最大参数差 `0.0363048`）。
+  - B 三者 lr 均精确为 `3e-4`。
+- 为 4096 步短跑可核验性，`rl_train.py` 仅加了两处只读观测输出（wrapper governor 参数启动打印、`TargetTrackCallback` 目标分布/切换统计与未满窗口 `_on_training_end` 补打，不改奖励、队列或 RNG）。改动后离线全套单测复跑：**`Ran 40 tests — OK`**。
+
+### 5. 清理与可起训结论
+- 所有 sim 实例均已在每步结束后按端口/PID 清理；终检 `9730/9731/9732/9760–9763/9780–9783` 全部无 LISTEN，`ps` 无残留 `donkey_sim`、`rl_train.py`、`dkcpp` 进程。未触碰 9091。
+- 关键产物 sha256：
+  - `outputs/steergov_probe/A.zip`：`57ff7ab09a22b53435175a7b9f88beed2a8c2ad1f6cf8ca2001489cf07b66ff9`。
+  - `outputs/steergov_probe/B.zip`：`8bb6d2846cefebf1c212db51254c6537b7e263ec235080c55708d7d79e5cdc86`。
+  - 训练日志：`outputs/steergov_probe/{A_train.log,B_train.log}`。
+- **结论：STEERGOV 训练与部署全链路探针全绿（1D+PI gate2 obs 逐位一致、当前 fork 3D gate2 无回归、协议 smoke 24/24、A/B 1D PPO 真实更新且 lr/seed/dt/目标随机均符合预注册口径），可按 `docs/advanced/steergov_prereg.md` 起正式 1M A/B 训练。**

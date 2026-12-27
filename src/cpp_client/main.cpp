@@ -111,6 +111,8 @@ static void drain(dk::SimClient& c, double seconds) {
             break;
         }
     }
+    // reset 落地窗口结束前清空可能积压的非遥测事件,防旧局 DQ/漏检查点串入新局
+    c.take_non_telemetry();
 }
 
 static void send_reset(dk::SimClient& c, long seed, double lateral) {
@@ -195,6 +197,15 @@ static void setup_obs(dk::ObsState& st, const Args& a, int64_t model_obs_dim = 0
     st.clear_episode();
 }
 
+// 读取下一帧 telemetry,并把此前到达的非遥测事件按序先喂给 st,再处理当前 telemetry:
+// 与 fork 接收线程的消息先后顺序一致,且保证 missed_checkpoint/DQ 不会漏进成功局统计。
+static nlohmann::json next_telemetry_synced(dk::SimClient& c, dk::ObsState& st) {
+    nlohmann::json t = c.next_telemetry();
+    for (const auto& ev : c.take_non_telemetry()) st.on_non_telemetry(ev);
+    st.on_telemetry(t);
+    return t;
+}
+
 // ---------------- gate1:骨架探针 ----------------
 static int gate1(const Args& a) {
     dk::SimClient c("127.0.0.1", static_cast<uint16_t>(a.port));
@@ -204,7 +215,8 @@ static int gate1(const Args& a) {
 
     send_reset(c, 8100, 1.0);
     drain(c, 1.2);
-    json t0 = c.next_telemetry();
+    dk::ObsState probe_st;
+    json t0 = next_telemetry_synced(c, probe_st);
     std::cout << "[gate1] post-reset frame: cte=" << t0.value("cte", -999.0)
               << " speed=" << t0.value("speed", -1.0)
               << " pos=(" << t0.value("pos_x", 0.0) << "," << t0.value("pos_y", 0.0)
@@ -230,7 +242,7 @@ static int gate1(const Args& a) {
     bool fid_ok = true;
     double arrive = now_ms();
     for (int i = 0; i < N; ++i) {
-        json t = c.next_telemetry();
+        json t = next_telemetry_synced(c, probe_st);
         double t1 = now_ms();
         inter.push_back(t1 - arrive);
         arrive = t1;
@@ -254,6 +266,25 @@ static int gate1(const Args& a) {
     return missing || !fid_ok ? 1 : 0;
 }
 
+// PI 纵向速度控制器:gate2(1D+--speed-governor 回放)与 gate4 共用同一公式。
+struct SpeedGovernor {
+    double target = 1.5;
+    double kp = 1.0;
+    double ki = 0.5;
+    double dt = 0.02;
+    double integral = 0.0;
+
+    void reset() { integral = 0.0; }
+
+    std::array<double, 2> update(double forward_vel) {
+        const double err = target - forward_vel;
+        integral = std::clamp(integral + err * dt, -2.0, 2.0);
+        const double u = kp * err + ki * integral;
+        if (u >= 0.0) return {std::min(1.0, u), 0.0};
+        return {0.0, std::min(1.0, -u)};
+    }
+};
+
 // ---------------- gate2:一致性回放 ----------------
 static int gate2(const Args& a) {
     if (a.onnx.empty() || a.jsonl.empty()) throw std::runtime_error("gate2 needs --onnx and --jsonl");
@@ -263,9 +294,30 @@ static int gate2(const Args& a) {
 
     dk::ObsState st;
     setup_obs(st, a, policy.obs_dim());
+    const bool use_pi_gov = a.speed_governor && policy.act_dim() == 1;
+    SpeedGovernor gov;
+    gov.kp = a.gov_kp;
+    gov.ki = a.gov_ki;
+    gov.dt = a.gov_dt;
+    gov.target = st.speed_target;
+    // 返回 inflight 更新后的本步 steer/throttle:pi 模式 steer 用录制侧原始 1D 输出,
+    // throttle 用本侧同公式 PI 展开值(在 obs 比对之后调用,下一行 obs 才看到它)。
+    auto advance_inflight = [&](const std::vector<double>& exp_act) {
+        if (exp_act.empty()) throw std::runtime_error("empty recorded action");
+        const float steer = static_cast<float>(exp_act[0]);
+        if (use_pi_gov) {
+            gov.target = st.speed_target;
+            const auto tb = gov.update(st.forward_vel);
+            st.record_action(steer, static_cast<float>(tb[0]));
+        } else {
+            const float thr = exp_act.size() > 1 ? static_cast<float>(exp_act[1]) : 0.0f;
+            st.record_action(steer, thr);
+        }
+    };
     const int expect_dim = static_cast<int>(policy.obs_dim());
     std::cout << "[gate2] obs_dim=" << expect_dim << " action_dim=" << policy.act_dim()
-              << " speed_target=" << st.speed_target << "\n";
+              << " speed_target=" << st.speed_target
+              << (use_pi_gov ? " speed_governor=on(1d steer only,pi inflight)" : "") << "\n";
     std::string line;
     long n = 0, obs_fail = 0, act_fail = 0;
     double max_obs_diff = 0, max_act_diff = 0;
@@ -278,6 +330,7 @@ static int gate2(const Args& a) {
         if (rec.contains("ep") && rec["ep"].get<int>() != cur_ep) {
             cur_ep = rec["ep"].get<int>();
             st.clear_episode();  // 也清零在飞历史;目标速度在下一行按需覆盖
+            gov.reset();         // PI 积分与每局状态同步清零
             last_frame_id = -1;
         }
         if (st.has_speed_target && rec.contains("speed_target") &&
@@ -290,7 +343,8 @@ static int gate2(const Args& a) {
         long fid = rec["telemetry"].contains("frame_id") ? rec["telemetry"]["frame_id"].get<long>() : -1;
         if (fid >= 0 && fid == last_frame_id) {
             auto exp_act_skip = rec["action"].get<std::vector<double>>();
-            st.record_action(static_cast<float>(exp_act_skip[0]), static_cast<float>(exp_act_skip[1]));
+            // 重复帧跳过 obs 比对,但仍按同一规则推进在飞历史(PI 模式同步积分推进)
+            advance_inflight(exp_act_skip);
             n++;
             continue;
         }
@@ -336,7 +390,8 @@ static int gate2(const Args& a) {
         // 在飞历史记【录制侧动作】(非本侧推断):两侧共享同一历史,obs 段测纯构造
         // 一致性;动作段单独测推断数值一致性。若记推断动作,1e-4 级浮点噪声会经
         // 在飞槽反馈放大成轨迹级分叉(帧 840 起 1e-4 → 1.72 案例),门失去意义。
-        st.record_action(static_cast<float>(exp_act[0]), static_cast<float>(exp_act[1]));
+        // 注意必须在上面 obs 比对之后更新 PI 与 inflight,与 Python 录制循环同序。
+        advance_inflight(exp_act);
         n++;
     }
     std::cout << "[gate2] frames=" << n << " max_obs_diff=" << max_obs_diff
@@ -366,11 +421,10 @@ static int gate3(const Args& a) {
     long frames = 0;
     double bound = a.ctl_step > 0 ? a.ctl_step : 10.0;
     while ((now_ms() - tstart) / 1000.0 < a.seconds) {
-        json t = c.next_telemetry();
+        next_telemetry_synced(c, st);
         double t1 = now_ms();
         cycle.push_back(t1 - arrive);
         arrive = t1;
-        st.on_telemetry(t);
         auto obs = st.obs_vector();
         double i0 = now_ms();
         auto act = policy.infer(obs);
@@ -401,22 +455,6 @@ static int gate3(const Args& a) {
 }
 
 // ---------------- gate4:驾驶验收 ----------------
-struct SpeedGovernor {
-    double target = 1.5;
-    double kp = 1.0;
-    double ki = 0.5;
-    double dt = 0.02;
-    double integral = 0.0;
-
-    std::array<double, 2> update(double forward_vel) {
-        const double err = target - forward_vel;
-        integral = std::clamp(integral + err * dt, -2.0, 2.0);
-        const double u = kp * err + ki * integral;
-        if (u >= 0.0) return {std::min(1.0, u), 0.0};
-        return {0.0, std::min(1.0, -u)};
-    }
-};
-
 struct EpResult {
     double reward = 0.0;
     int steps = 0;
@@ -428,6 +466,9 @@ struct EpResult {
     double max_brake = 0.0;
     double low_n = 0;
     int lap = 0;
+    bool missed_checkpoint = false;
+    bool dq = false;
+    bool aborted = false;
     std::string reason;
     bool parked = false;
     bool crash = false;
@@ -439,15 +480,16 @@ static EpResult run_episode(dk::SimClient& c, dk::Policy& policy, dk::ObsState& 
     send_reset(c, seed, lateral);
     drain(c, 1.0);
     st.clear_episode();
-    if (gov != nullptr) gov->integral = 0.0;
-    json first = c.next_telemetry();
-    st.on_telemetry(first);
+    if (gov != nullptr) gov->reset();
+    next_telemetry_synced(c, st);
     auto obs = st.obs_vector();
     EpResult out;
     out.reason = "max_steps";
     while (out.steps < max_steps) {
         auto act = policy.infer(obs);
-        double throttle = static_cast<double>(act[1]);
+        if (act.empty()) throw std::runtime_error("policy returned empty action");
+        // 1D 无 PI 时 throttle/brake 均为 0:仅用于探针,不用于正式驾驶验收。
+        double throttle = act.size() >= 2 ? static_cast<double>(act[1]) : 0.0;
         double brake = act.size() >= 3 ? static_cast<double>(act[2]) : 0.0;
         if (gov != nullptr) {
             const auto tb = gov->update(st.forward_vel);
@@ -456,8 +498,7 @@ static EpResult run_episode(dk::SimClient& c, dk::Policy& policy, dk::ObsState& 
         }
         st.record_action(act[0], static_cast<float>(throttle));  // 在飞历史记实际发出的 steer/throttle
         send_control(c, act[0], throttle, brake);
-        json t = c.next_telemetry();
-        st.on_telemetry(t);
+        next_telemetry_synced(c, st);
         bool done = st.over;
         double r = st.calc_reward(done);
         obs = st.obs_vector();
@@ -474,12 +515,16 @@ static EpResult run_episode(dk::SimClient& c, dk::Policy& policy, dk::ObsState& 
             os.setf(std::ios::fixed);
             os.precision(2);
             os << "terminated(cte=" << st.cte << " hit=" << st.hit << " flipped=" << st.flipped
+               << " missed_ckpt=" << st.missed_checkpoint << " dq=" << st.dq
                << " stuck=" << st.stuck_time << " lap=" << st.lap << " pos=(" << st.x << ","
                << st.y << "," << st.z << "))";
             out.reason = os.str();
             break;
         }
     }
+    out.missed_checkpoint = st.missed_checkpoint;
+    out.dq = st.dq;
+    out.aborted = st.aborted;
     out.mean_speed = out.speed_sum / std::max(out.steps, 1);
     out.mean_throttle = out.throttle_sum / std::max(out.steps, 1);
     out.parked = out.mean_speed < 1.0;
@@ -512,7 +557,11 @@ static int gate4(const Args& a) {
     SpeedGovernor* gov_ptr = a.speed_governor ? &gov : nullptr;
     if (a.speed_governor) {
         std::cout << "[gate4] speed_governor=on kp=" << gov.kp << " ki=" << gov.ki
-                  << " dt=" << gov.dt << " target=" << gov.target << "\n";
+                  << " dt=" << gov.dt << " target=" << gov.target
+                  << " steer_source=act[0]\n";
+    } else if (policy.act_dim() == 1) {
+        std::cout << "[gate4] WARNING: 1D model without --speed-governor -> throttle=0 brake=0 "
+                     "(probe only, not for driving acceptance)\n";
     }
     std::vector<EpResult> eps;
     json per_ep = json::array();
@@ -526,7 +575,9 @@ static int gate4(const Args& a) {
             {"brake_sum", r.brake_sum}, {"mean_brake", r.brake_sum / std::max(r.steps, 1)},
             {"max_brake", r.max_brake},
             {"lowspeed_frac", r.low_n / std::max(r.steps, 1)},
-            {"lap", r.lap}, {"parked", r.parked}, {"crash", r.crash},
+            {"lap", r.lap}, {"missed_checkpoint", r.missed_checkpoint},
+            {"dq", r.dq}, {"aborted", r.aborted},
+            {"parked", r.parked}, {"crash", r.crash},
             {"success", r.success}, {"reason", r.reason}
         });
         eps.push_back(r);

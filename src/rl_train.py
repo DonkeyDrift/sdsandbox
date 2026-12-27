@@ -22,8 +22,13 @@ import gym_donkeycar  # noqa: F401 注册 donkey-* env
 from gymnasium import spaces
 from stable_baselines3 import PPO, SAC
 from stable_baselines3.common.callbacks import BaseCallback, CallbackList, CheckpointCallback, EvalCallback
-from stable_baselines3.common.utils import explained_variance
+from stable_baselines3.common.utils import explained_variance, FloatSchedule
 from stable_baselines3.common.vec_env import SubprocVecEnv, VecMonitor
+
+try:
+    from speed_governor import SpeedGovernor
+except ImportError:
+    from .speed_governor import SpeedGovernor
 
 SPAWN_DEFAULT = {
     "node_min": 5,
@@ -118,6 +123,10 @@ def parse_args():
     parser.add_argument("--obs-inflight", action="store_true", default=False,
                         help="INFLIGHT 实验:观测追加策略最近 2 步 steer/throttle,8→12 维"
                              "(有 speed_target 时 9→13 维);需配 --action-delay")
+    parser.add_argument("--steer-governor", action="store_true", default=False,
+                        help="STEERGOV:PPO 只输出 1D steer,训练 wrapper 内用 PI(kp=1,ki=0.5,dt=args.time_step) "
+                             "展开为 [steer,throttle,brake] 再整体过 delay/jitter;隐含 enable_brake "
+                             "与 obs_inflight(观测 13D),需配 speed_target(s) 与 speed-track-reward")
     parser.add_argument("--seed", type=int, default=1, help="训练/出生随机种子")
     parser.add_argument("--save", default=None, help="最终模型保存路径(默认 outputs/rl_<algo>.zip)")
     parser.add_argument("--tb", default="outputs/rl_tb", help="tensorboard 日志目录")
@@ -144,6 +153,19 @@ def validate_speed_args(args):
         raise ValueError("--speed-target 必须 > 0")
     if sts is not None and (len(sts) == 0 or any(v <= 0 for v in sts)):
         raise ValueError("--speed-targets 必须是非空正数列表")
+    if getattr(args, "steer_governor", False):
+        if st is None and sts is None:
+            raise ValueError("--steer-governor 需要 --speed-target 或 --speed-targets")
+        if not getattr(args, "speed_track_reward", False):
+            raise ValueError("--steer-governor 需要 --speed-track-reward")
+        if getattr(args, "algo", "ppo") != "ppo":
+            raise ValueError("--steer-governor 当前仅支持 --algo ppo")
+        if not getattr(args, "state_obs", True):
+            raise ValueError("--steer-governor 仅支持状态量观测(13D)")
+        if getattr(args, "time_step", 0.05) <= 0:
+            raise ValueError("--steer-governor 要求 --time-step > 0 作为 PI dt")
+        args.enable_brake = True
+        args.obs_inflight = True
     if getattr(args, "speed_track_reward", False):
         if st is None and sts is None:
             raise ValueError("--speed-track-reward 需要 --speed-target 或 --speed-targets")
@@ -153,6 +175,28 @@ def validate_speed_args(args):
             raise ValueError("--speed-track-reward 不与 --no-progress-timeout 叠加")
         if getattr(args, "speed_track_weight", 1.0) <= 0:
             raise ValueError("--speed-track-weight 必须 > 0")
+
+
+def override_learning_rate(model, lr):
+    """覆盖续训学习率:SB3 _update_learning_rate 读 lr_schedule 而非 learning_rate 字段。"""
+    lr = float(lr)
+    model.learning_rate = lr
+    model.lr_schedule = FloatSchedule(lr)
+    opts = []
+    for owner in (model.policy, getattr(model.policy, "actor", None),
+                  getattr(model.policy, "critic", None)):
+        opt = getattr(owner, "optimizer", None)
+        if opt is not None and all(opt is not seen for seen in opts):
+            opts.append(opt)
+    for opt in opts:
+        for group in opt.param_groups:
+            group["lr"] = lr
+
+
+def load_resume_model(ctor, path, env, args):
+    # 显式传 seed=args.seed:SB3 load 在 _setup_model 前写入 self.seed 并据此 set_random_seed,
+    # 不沿用 checkpoint 里的旧 seed(如 A 的 init 模型 seed=0)。
+    return ctor.load(path, env=env, tensorboard_log=args.tb, verbose=1, seed=args.seed)
 
 
 def make_env(rank: int, args, spawn_cfg, headless, img_enc, time_limit=None):
@@ -189,13 +233,18 @@ def make_env(rank: int, args, spawn_cfg, headless, img_enc, time_limit=None):
         if args.no_progress_timeout > 0:
             conf["no_progress_timeout"] = args.no_progress_timeout  # 奖励 v2 杀停车
             conf["no_progress_dist"] = args.no_progress_dist
-        if getattr(args, "enable_brake", False):
+        if getattr(args, "enable_brake", False) or getattr(args, "steer_governor", False):
             conf["enable_brake"] = True
         if getattr(args, "speed_target", None) is not None:
             conf["speed_target"] = args.speed_target
         elif getattr(args, "speed_targets", None) is not None:
             conf["speed_targets"] = list(args.speed_targets)
         env = gym.make("donkey-mountain-track-v0", conf=conf)
+        if time_limit:
+            # TimeLimit 放在 ActionDelay/SpeedTrackReward 内侧:截断步 truncated=True 与
+            # 原始奖励先传给内层/外层 wrapper,SpeedTrackRewardWrapper 才能保留截断步奖励;
+            # 观测向量不变,ActionDelay 的队列/延迟语义不变。
+            env = gym.wrappers.TimeLimit(env, max_episode_steps=time_limit)
         if args.cam_dr:
             if args.state_obs:
                 raise SystemExit("--cam-dr 仅视觉观测适用")
@@ -203,17 +252,16 @@ def make_env(rank: int, args, spawn_cfg, headless, img_enc, time_limit=None):
         if args.action_hold_prob > 0:
             env = StickyActionWrapper(env, hold_prob=args.action_hold_prob,
                                       hold_max=args.action_hold_max)
-        if args.action_delay > 0 or getattr(args, "obs_inflight", False):
+        steer_governor = getattr(args, "steer_governor", False)
+        gov = SpeedGovernor(None, dt=args.time_step) if steer_governor else False
+        if args.action_delay > 0 or getattr(args, "obs_inflight", False) or steer_governor:
             env = ActionDelayWrapper(env, delay=args.action_delay, jitter=args.action_jitter,
-                                     obs_inflight=getattr(args, "obs_inflight", False))
+                                     obs_inflight=(getattr(args, "obs_inflight", False) or steer_governor),
+                                     speed_governor=gov)
         if args.speed_bonus > 0:
             env = SpeedBonusWrapper(env, k=args.speed_bonus)  # FASTSAFE 速度杠杆(默认不包装)
         if getattr(args, "speed_track_reward", False):
             env = SpeedTrackRewardWrapper(env, weight=args.speed_track_weight, max_cte=args.max_cte)
-        if time_limit:
-            # 本环境不自带步数上限(只 terminated 不 truncated);EvalCallback 的
-            # evaluate_policy 没有步数预算,好策略永不撞墙会把评测永远挂住。
-            env = gym.wrappers.TimeLimit(env, max_episode_steps=time_limit)
         return env
 
     return _init
@@ -260,14 +308,29 @@ class ActionDelayWrapper(gym.Wrapper):
     [a_{k-1}.steer, a_{k-1}.thr, a_{k-2}.steer, a_{k-2}.thr];3D 动作也只取 [:2]。
     无目标速度时 8→12 维,有目标速度(fork 已加 target/10 成 9 维)时 9→13 维。
     增强发生在 wrapper 层(策略视角),非 fork 层(延迟动作视角)——
-    策略要看到的是自己输出了什么,不是延迟后执行了什么。"""
-
-    def __init__(self, env, delay=1, jitter=0, obs_inflight=False):
+    策略要看到的是自己输出了什么,不是延迟后执行了什么。
+    speed_governor=True(或传 SpeedGovernor 实例):策略 action_space 变为 1D steer,
+    每次决策先用最近观测的 forward_vel/speed_target 算 PI 得到 3D 动作再入延迟队列,
+    inflight 段对应缓冲中的实际 3D 命令的 steer/throttle;reset 清空 PI 积分。
+    dt 为控制周期:训练由 make_env 显式传 dt=args.time_step(同步 0.05s);直接传
+    speed_governor=True 或 rl_eval/C++ 默认仍为 dt=0.02(适配 20ms 部署控制周期)。"""
+    def __init__(self, env, delay=1, jitter=0, obs_inflight=False, speed_governor=False):
         super().__init__(env)
         self.delay = delay
         self.jitter = jitter
         self.obs_inflight = bool(obs_inflight)
+        self.governor = (speed_governor if isinstance(speed_governor, SpeedGovernor)
+                         else SpeedGovernor(None) if speed_governor else None)
         self._buf = None
+        self._last_obs = None
+        self._last_info = {}
+        if self.governor is not None:
+            if tuple(env.action_space.shape) != (3,):
+                raise ValueError("speed_governor 要求内层环境动作空间为 3D [steer,throttle,brake]")
+            self.action_space = gym.spaces.Box(
+                low=-1.0, high=1.0, shape=(1,), dtype=np.float32)
+            print("[ActionDelayWrapper] speed_governor=on kp=%.4g ki=%.4g dt=%.4g action_shape=(1,)"
+                  % (self.governor.kp, self.governor.ki, self.governor.dt), flush=True)
         if self.obs_inflight:
             n = env.observation_space.shape[0]
             self.observation_space = gym.spaces.Box(
@@ -282,11 +345,30 @@ class ActionDelayWrapper(gym.Wrapper):
 
     def reset(self, **kwargs):
         self._fresh()
+        if self.governor is not None:
+            self.governor.reset()
         out = self.env.reset(**kwargs)  # gymnasium: (obs, info)
-        if self.obs_inflight:
+        if isinstance(out, tuple) and len(out) == 2:
             obs, info = out
-            return self._augment(obs), info
+            self._last_obs, self._last_info = obs, (info or {})
+            if self.obs_inflight:
+                return self._augment(obs), info
+            return out
+        self._last_obs, self._last_info = out, {}
         return out
+
+    def _apply_governor(self, steer):
+        info = self._last_info or {}
+        obs = self._last_obs
+        target = info.get("speed_target")
+        if target is None and obs is not None and len(obs) >= 9:
+            target = float(obs[8]) * 10.0
+        fv = info.get("forward_vel")
+        if fv is None and obs is not None and len(obs) >= 3:
+            fv = float(obs[2]) * 10.0
+        if fv is None:
+            raise RuntimeError("speed_governor 缺少 forward_vel(info 与 obs[2] 均不可用)")
+        return self.governor.update(fv, float(steer), target=target)
 
     def _augment(self, obs):
         """追加 [a_{k-1}, a_{k-2}](策略最近 2 步输出;不足补零)。
@@ -299,9 +381,13 @@ class ActionDelayWrapper(gym.Wrapper):
     def step(self, action):
         if self._buf is None:
             self._fresh()
-        self._buf.append(np.asarray(action, dtype=np.float32).copy())
+        if self.governor is not None:
+            queued = self._apply_governor(np.asarray(action, dtype=np.float32).reshape(-1)[0])
+        else:
+            queued = np.asarray(action, dtype=np.float32).copy()
+        self._buf.append(queued)
         if self.delay == 0 and not self.jitter:
-            old = action
+            old = queued if self.governor is not None else action
         elif self.jitter and len(self._buf) > 1:
             k = min(self.jitter, len(self._buf) - 1)
             idx = int(self.env.unwrapped.np_random.integers(0, k))
@@ -309,8 +395,10 @@ class ActionDelayWrapper(gym.Wrapper):
         else:
             old = self._buf[0]
         if old is None:
-            old = np.zeros_like(action)
+            old = np.zeros(3, dtype=np.float32) if self.governor is not None else np.zeros_like(action)
         out = self.env.step(old)  # gymnasium: (obs, reward, terminated, truncated, info)
+        if isinstance(out, tuple) and len(out) == 5:
+            self._last_obs, self._last_info = out[0], (out[4] or {})
         if self.obs_inflight:
             obs, reward, terminated, truncated, info = out
             out = (self._augment(obs), reward, terminated, truncated, info)
@@ -386,10 +474,35 @@ class TargetTrackCallback(BaseCallback):
         self._low_n = 0
         self._eps, self._crash = 0, 0
         self._ep_lens, self._ep_rews = [], []
+        self._tgt_hist, self._tgt_last, self._tgt_switches = {}, {}, 0
         self._next_report = self.interval
 
+    def _flush_window(self):
+        ms = self._fv_sum / max(1, self._fv_n)
+        mt = self._tgt_sum / max(1, self._fv_n)
+        mae = self._mae_sum / max(1, self._fv_n)
+        low = self._low_n / max(1, self._fv_n)
+        cr = self._crash / max(1, self._eps)
+        ml = float(np.mean(self._ep_lens)) if self._ep_lens else 0.0
+        mr = float(np.mean(self._ep_rews)) if self._ep_rews else 0.0
+        hist_s = ",".join("%s:%d" % (k, self._tgt_hist[k]) for k in sorted(self._tgt_hist))
+        print("[SPEEDCMD] step=%d mean_speed=%.4f target=%.4f MAE=%.4f lowspeed_frac=%.4f "
+              "eps=%d crash_rate=%.4f ep_len=%.1f ep_rew=%.2f targets={%s} tgt_switches=%d"
+              % (self.num_timesteps, ms, mt, mae, low, self._eps, cr, ml, mr, hist_s, self._tgt_switches),
+              flush=True)
+        for key, val in (("mean_speed", ms), ("target", mt), ("MAE", mae),
+                         ("lowspeed_frac", low), ("crash_rate", cr),
+                         ("ep_len", ml), ("ep_rew", mr), ("tgt_switches", self._tgt_switches)):
+            self.logger.record("speedcmd/" + key, val)
+        self._reset_window()
+
+    def _on_training_end(self) -> None:
+        # 短烟训/尾段未满 interval 时也留下目标分布证据;满窗口刚重置后 _fv_n==0 不重复打印
+        if self._fv_n > 0:
+            self._flush_window()
+
     def _on_step(self) -> bool:
-        for info in self.locals.get("infos", []):
+        for i, info in enumerate(self.locals.get("infos", [])):
             fv = info.get("forward_vel")
             tgt = info.get("speed_target")
             if fv is not None and tgt is not None:
@@ -400,6 +513,13 @@ class TargetTrackCallback(BaseCallback):
                 self._fv_n += 1
                 if abs(fv_f) < self.LOW_SPEED_EPS:
                     self._low_n += 1
+            if tgt is not None:
+                tk = "%g" % round(float(tgt), 6)
+                self._tgt_hist[tk] = self._tgt_hist.get(tk, 0) + 1
+                prev_t = self._tgt_last.get(i)
+                if prev_t is not None and prev_t != tk:
+                    self._tgt_switches += 1
+                self._tgt_last[i] = tk
             ep = info.get("episode")
             if ep is not None:
                 self._eps += 1
@@ -408,22 +528,8 @@ class TargetTrackCallback(BaseCallback):
                 if not info.get("TimeLimit.truncated", False):
                     self._crash += 1
         if self.num_timesteps >= self._next_report:
-            ms = self._fv_sum / max(1, self._fv_n)
-            mt = self._tgt_sum / max(1, self._fv_n)
-            mae = self._mae_sum / max(1, self._fv_n)
-            low = self._low_n / max(1, self._fv_n)
-            cr = self._crash / max(1, self._eps)
-            ml = float(np.mean(self._ep_lens)) if self._ep_lens else 0.0
-            mr = float(np.mean(self._ep_rews)) if self._ep_rews else 0.0
-            print("[SPEEDCMD] step=%d mean_speed=%.4f target=%.4f MAE=%.4f lowspeed_frac=%.4f "
-                  "eps=%d crash_rate=%.4f ep_len=%.1f ep_rew=%.2f"
-                  % (self.num_timesteps, ms, mt, mae, low, self._eps, cr, ml, mr), flush=True)
-            for key, val in (("mean_speed", ms), ("target", mt), ("MAE", mae),
-                             ("lowspeed_frac", low), ("crash_rate", cr),
-                             ("ep_len", ml), ("ep_rew", mr)):
-                self.logger.record("speedcmd/" + key, val)
+            self._flush_window()
             n = self.interval
-            self._reset_window()
             self._next_report = self.num_timesteps - (self.num_timesteps % self.interval) + n
         return True
 
@@ -759,9 +865,11 @@ def main():
     print("[rl_train] algo=%s sync_mode=%s state_obs=%s img_enc=%s spawn=%s resume=%s seed=%d"
           % (args.algo, args.sync_mode, args.state_obs, img_enc, spawn_cfg, args.resume, args.seed))
     print("[rl_train] speedcmd: enable_brake=%s speed_target=%s speed_targets=%s "
-          "speed_track_reward=%s speed_track_weight=%.3f obs_inflight=%s action_delay=%d action_jitter=%d"
+          "speed_track_reward=%s speed_track_weight=%.3f obs_inflight=%s action_delay=%d action_jitter=%d "
+          "steer_governor=%s"
           % (args.enable_brake, args.speed_target, args.speed_targets, args.speed_track_reward,
-             args.speed_track_weight, args.obs_inflight, args.action_delay, args.action_jitter))
+             args.speed_track_weight, args.obs_inflight, args.action_delay, args.action_jitter,
+             args.steer_governor))
 
     envs = SubprocVecEnv([make_env(rank, args, spawn_cfg, headless, img_enc,
                                    time_limit=args.train_time_limit) for rank in range(args.envs)])
@@ -784,9 +892,9 @@ def main():
             raise SystemExit("--bc-lambda 仅支持 --vision --algo ppo")
     if args.resume:
         ctor = PPO if args.algo == "ppo" else SAC
-        model = ctor.load(args.resume, env=envs, tensorboard_log=args.tb, verbose=1)
+        model = load_resume_model(ctor, args.resume, envs, args)
         if args.lr is not None:
-            model.learning_rate = args.lr  # 覆盖已存学习率(续训已收敛模型必配)
+            override_learning_rate(model, args.lr)
         print("[rl_train] resumed from %s lr=%s" % (args.resume, args.lr))
         if use_bc:
             # V3-ANCHOR: 续训 + BC 正则。先按 PPO 加载(保留全部 PPO 状态),

@@ -212,35 +212,10 @@ def _is_success(steps, reason, parked, max_steps):
             and steps >= max_steps)
 
 
-SPEED_GOV_KP = 1.0
-SPEED_GOV_KI = 0.5
-SPEED_GOV_DT = 0.02
-
-
-class SpeedGovernor:
-    """PI 纵向速度控制器:steer 取模型输出,throttle/brake 由 PI 产生。
-    公式与 C++ gate4 --speed-governor 一致:integral 每局清零并 clamp[-2,2],
-    err=target-forward_vel,u=kp*err+ki*integral,u>=0 给油门否则给刹车。"""
-
-    def __init__(self, target, kp=SPEED_GOV_KP, ki=SPEED_GOV_KI, dt=SPEED_GOV_DT):
-        self.target = float(target)
-        self.kp = float(kp)
-        self.ki = float(ki)
-        self.dt = float(dt)
-        self.integral = 0.0
-
-    def reset(self):
-        self.integral = 0.0
-
-    def update(self, forward_vel, steer):
-        err = self.target - float(forward_vel)
-        self.integral = min(2.0, max(-2.0, self.integral + err * self.dt))
-        u = self.kp * err + self.ki * self.integral
-        if u >= 0.0:
-            throttle, brake = min(1.0, u), 0.0
-        else:
-            throttle, brake = 0.0, min(1.0, -u)
-        return np.array([float(steer), throttle, brake], dtype=np.float32)
+try:
+    from speed_governor import SPEED_GOV_KP, SPEED_GOV_KI, SPEED_GOV_DT, SpeedGovernor
+except ImportError:
+    from .speed_governor import SPEED_GOV_KP, SPEED_GOV_KI, SPEED_GOV_DT, SpeedGovernor
 
 
 def validate_speed_governor_args(args):

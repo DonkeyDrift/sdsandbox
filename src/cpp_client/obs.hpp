@@ -1,8 +1,8 @@
 // 状态观测构造:逐字段镜像 GymDonkeyCar fork 的
-// gym_donkeycar/envs/donkey_sim.py —— on_telemetry 的字段更新顺序、
+// gym_donkeycar/envs/donkey_sim.py —— on_telemetry 的 staged 字段语义、
 // observe() 的 base8(+target/10)(+inflight4) 向量、calc_reward、determine_episode_over。
-// 关键陷阱:on_telemetry 里 forward_vel 用【上一帧】的 roll/pitch/yaw 和 vel
-// 计算(先算 forward_vel 再更新 vel/姿态),C++ 必须同样顺序,否则 obs 逐点不合。
+// staged forward_vel:本消息存在 pitch/yaw/roll 或 vel_* 则取当前消息值,缺省才回退旧值,
+// 不滞后一帧;missed_checkpoint/DQ/aborted 非遥测事件由 on_non_telemetry 汇入并在终止判定生效。
 #pragma once
 
 #include <algorithm>
@@ -26,6 +26,9 @@ struct ObsState {
     double roll = 0.0, pitch = 0.0, yaw = 0.0;
     std::string hit = "none";
     bool over = false;
+    bool missed_checkpoint = false;
+    bool dq = false;
+    bool aborted = false;
     long steps_since_reset = 0;
     double collision_impulse = 0.0;
     bool flipped = false;
@@ -44,7 +47,8 @@ struct ObsState {
     bool obs_inflight = false;
     float inflight[4] = {0.f, 0.f, 0.f, 0.f};  // [a_{k-1}.steer, a_{k-1}.thr, a_{k-2}.steer, a_{k-2}.thr]
 
-    // fork on_telemetry 的字段处理顺序(fork 行 715-795)。
+    // fork on_telemetry(_validated_telemetry_updates + on_telemetry)语义:
+    // 其余字段处理顺序保持,forward_vel 从 staged pitch/yaw/roll/vel 计算。
     void on_telemetry(const nlohmann::json& m) {
         steps_since_reset++;
 
@@ -55,11 +59,16 @@ struct ObsState {
         }
         if (m.contains("speed")) speed = m["speed"].get<double>();
 
-        // forward_vel:上一帧 pitch/yaw/roll + 上一帧 vel(此时 vel/姿态还没更新)
         {
-            const double e0 = pitch * M_PI / 180.0;  // pitch
-            const double e1 = yaw * M_PI / 180.0;    // yaw
-            const double e2 = roll * M_PI / 180.0;   // roll
+            const double st_pitch = m.contains("pitch") ? m["pitch"].get<double>() : pitch;
+            const double st_yaw = m.contains("yaw") ? m["yaw"].get<double>() : yaw;
+            const double st_roll = m.contains("roll") ? m["roll"].get<double>() : roll;
+            const double st_vx = m.contains("vel_x") ? m["vel_x"].get<double>() : vel_x;
+            const double st_vy = m.contains("vel_y") ? m["vel_y"].get<double>() : vel_y;
+            const double st_vz = m.contains("vel_z") ? m["vel_z"].get<double>() : vel_z;
+            const double e0 = st_pitch * M_PI / 180.0;  // pitch
+            const double e1 = st_yaw * M_PI / 180.0;    // yaw
+            const double e2 = st_roll * M_PI / 180.0;   // roll
             const double cx = std::cos(e0 * 0.5), sx = std::sin(e0 * 0.5);
             const double cy = std::cos(e1 * 0.5), sy = std::sin(e1 * 0.5);
             const double cz = std::cos(e2 * 0.5), sz = std::sin(e2 * 0.5);
@@ -68,7 +77,6 @@ struct ObsState {
             const double qy = cz * sx * cy + sz * cx * sy;
             const double qz = cz * cx * sy - sz * sx * cy;
             const double qw = cz * cx * cy + sz * sx * sy;
-            // rotate_vec(q, [0,0,1]) = forward
             auto cross = [](double ax, double ay, double az, double bx, double by, double bz,
                             double& ox, double& oy, double& oz) {
                 ox = ay * bz - az * by;
@@ -81,8 +89,8 @@ struct ObsState {
             const double s = 2.0 * qw;
             const double fx = 0.0 + uvx * s + uuvx * 2.0;
             const double fy = 0.0 + uvy * s + uuvy * 2.0;
-            const double fz = 1.0 + uvz * s + uuvz * 2.0;  // v=[0,0,1],v[2]=1
-            forward_vel = fx * vel_x + fy * vel_y + fz * vel_z;
+            const double fz = 1.0 + uvz * s + uuvz * 2.0;
+            forward_vel = fx * st_vx + fy * st_vy + fz * st_vz;
         }
 
         if (m.contains("gyro_x")) {
@@ -90,16 +98,12 @@ struct ObsState {
             gyro_y = m["gyro_y"].get<double>();
             gyro_z = m["gyro_z"].get<double>();
         }
-        if (m.contains("vel_x")) {  // vel 在 forward_vel 之后更新
-            vel_x = m["vel_x"].get<double>();
-            vel_y = m["vel_y"].get<double>();
-            vel_z = m["vel_z"].get<double>();
-        }
-        if (m.contains("roll")) {  // 姿态在 forward_vel 之后更新
-            roll = m["roll"].get<double>();
-            pitch = m["pitch"].get<double>();
-            yaw = m["yaw"].get<double>();
-        }
+        if (m.contains("vel_x")) vel_x = m["vel_x"].get<double>();
+        if (m.contains("vel_y")) vel_y = m["vel_y"].get<double>();
+        if (m.contains("vel_z")) vel_z = m["vel_z"].get<double>();
+        if (m.contains("roll")) roll = m["roll"].get<double>();
+        if (m.contains("pitch")) pitch = m["pitch"].get<double>();
+        if (m.contains("yaw")) yaw = m["yaw"].get<double>();
         if (m.contains("cte")) cte = m["cte"].get<double>();
 
         if (m.contains("collision_impulse")) collision_impulse = m["collision_impulse"].get<double>();
@@ -116,19 +120,27 @@ struct ObsState {
         determine_episode_over();
     }
 
-    // fork determine_episode_over(fork 行 827-854,含出生宽限)
+    // 非遥测事件:sim_client.hpp::next_telemetry 不再丢弃,经此汇入 handler 状态。
+    // 与 fork on_missed_checkpoint/on_DQ 一致,先置标志,由下一帧 on_telemetry 末尾判终止;
+    // 若调用方在事件后立即调用 determine_episode_over 同样生效。
+    void on_non_telemetry(const nlohmann::json& m) {
+        const std::string mt = m.value("msg_type", std::string());
+        if (mt == "missed_checkpoint") missed_checkpoint = true;
+        else if (mt == "DQ") dq = true;
+        else if (mt == "aborted") { aborted = true; over = true; }
+    }
+
+    // fork determine_episode_over(含出生宽限只挡 cte,不吞 hit/missed_checkpoint/DQ)
     void determine_episode_over() {
-        if (std::fabs(cte) > max_cte) {
-            if (steps_since_reset < 5 && std::fabs(cte) > 2.0 * max_cte) {
-                // 出生宽限
-            } else {
-                over = true;
-            }
-        } else if (hit != "none") {
-            over = true;
-        }
+        const double cte_abs = std::fabs(cte);
+        const bool in_spawn_grace = steps_since_reset < 5 && cte_abs <= 2.0 * max_cte;
+        if (cte_abs > max_cte && !in_spawn_grace) over = true;
+        else if (hit != "none") over = true;
+        else if (missed_checkpoint) over = true;
+        else if (dq) over = true;
         if (flipped) over = true;
         if (stuck_time > stuck_thresh) over = true;
+        if (aborted) over = true;
     }
 
     // fork observe() 的状态向量(float32 截断前用 double 算,与 numpy 一致)。
@@ -185,6 +197,9 @@ struct ObsState {
         vel_x = vel_y = vel_z = 0.0;
         roll = pitch = yaw = 0.0;
         over = false;
+        missed_checkpoint = false;
+        dq = false;
+        aborted = false;
         collision_impulse = 0.0;
         flipped = false;
         stuck_time = 0.0;

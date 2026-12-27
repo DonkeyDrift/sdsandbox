@@ -1,5 +1,5 @@
-// ONNX Runtime(C API)策略推理封装:obs(1xN float32) -> [steering, throttle(, brake)]。
-// N 从模型输入 shape 自动读取(8/9/12/13),动作维从输出 shape 自动读取(2/3),
+// ONNX Runtime(C API)策略推理封装:obs(1xN float32) -> [steering(, throttle(, brake))]。
+// N 从模型输入 shape 自动读取(8/9/12/13),动作维从输出 shape 自动读取(1/2/3;1D 仅 steer),
 // 与 src/export_onnx.py 的导出一致("obs"/"action"),单线程执行配置优先低延迟。
 #pragma once
 
@@ -48,7 +48,7 @@ public:
         if (obs_dim_ != 8 && obs_dim_ != 9 && obs_dim_ != 12 && obs_dim_ != 13)
             throw std::runtime_error("unexpected obs last dim=" + std::to_string(obs_dim_));
         act_dim_ = read_last_dim(false);
-        if (act_dim_ != 2 && act_dim_ != 3)
+        if (act_dim_ != 1 && act_dim_ != 2 && act_dim_ != 3)
             throw std::runtime_error("unexpected action last dim=" + std::to_string(act_dim_));
     }
 

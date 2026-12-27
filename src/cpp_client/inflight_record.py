@@ -11,6 +11,12 @@ ActionDelayWrapper._augment 同一函数,顺序 [最新, 次新]。
 同一动作序列分别走 (a) wrapper._augment (b) 本脚本的 recent+inflight_pair 路径,
 断言 12 维观测逐位一致;不过则退出码 1。先跑 --unit 再放量录制。
 
+--steer-governor(STEERGOV,别名 --speed-governor):模型为 1D steer(obs 13D,需 --speed-target),
+录制循环用共享 SpeedGovernor(kp=1,ki=0.5,dt=0.02,reset 清积分)按最近 info 的
+forward_vel/speed_target 展开 [steer,throttle,brake] 后 take_action(自动开启 enable_brake)。
+jsonl 的 action 仍存模型原始 1D 输出(供 ONNX 全维 steer 对比),obs inflight 存实际发出的
+展开后 steer/throttle。C++ 侧配 dkcpp gate2 ... --speed-governor 回放。
+
 用法(需先有 sim 在跑):
   python3 src/cpp_client/inflight_record.py --port 9621 \
       --model outputs/rl_export/inflight_gate_model.zip \
@@ -20,14 +26,17 @@ ActionDelayWrapper._augment 同一函数,顺序 [最新, 次新]。
 import argparse
 import copy
 import json
+import os
 import sys
 
 import numpy as np
 
 sys.path.insert(0, "/Users/hwp/Dev/DKC/GymDonkeyCar")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, "src")
 
 from rl_train import inflight_pair  # noqa: E402
+from speed_governor import SpeedGovernor  # noqa: E402
 
 SPAWN = {"node_min": 5, "node_max": 245, "lateral_offset": 1.0, "heading_noise": 8.0}
 
@@ -92,7 +101,14 @@ def unit_check():
     return 0 if ok else 1
 
 
+def validate_record_args(args):
+    if getattr(args, "steer_governor", False):
+        if args.speed_target is None or args.speed_target <= 0:
+            raise ValueError("--steer-governor 录制需要正数 --speed-target(模型为 13D obs)")
+
+
 def record(args):
+    validate_record_args(args)
     from gym_donkeycar.envs.donkey_sim import DonkeyUnitySimContoller
     from stable_baselines3 import PPO
 
@@ -114,7 +130,8 @@ def record(args):
         # 注意:obs_inflight 不进 conf——增强在录制循环侧(策略视角),
         # 与训练侧 ActionDelayWrapper 同构;fork 层只负责 base8(+target/10)。
     }
-    if args.enable_brake:
+    if args.enable_brake or getattr(args, "steer_governor", False):
+        # 1D+PI 需要把 PI brake 第三维真正发到 sim;模型本身仍只输出 1D steer
         conf["enable_brake"] = True
     if args.speed_target is not None:
         conf["speed_target"] = args.speed_target
@@ -135,10 +152,15 @@ def record(args):
     expected_obs = (9 if args.speed_target is not None else 8) + 4
     if model.observation_space.shape != (expected_obs,):
         raise SystemExit("record model obs %s != expected %d" % (model.observation_space.shape, expected_obs))
-    expected_act = 3 if args.enable_brake else 2
+    steer_gov = getattr(args, "steer_governor", False)
+    expected_act = 1 if steer_gov else (3 if args.enable_brake else 2)
     if model.action_space.shape != (expected_act,):
-        raise SystemExit("record model act %s != expected %d(--enable-brake=%s)"
-                         % (model.action_space.shape, expected_act, args.enable_brake))
+        raise SystemExit("record model act %s != expected %d(steer-governor=%s enable-brake=%s)"
+                         % (model.action_space.shape, expected_act, steer_gov, args.enable_brake))
+    gov = SpeedGovernor(args.speed_target, kp=1.0, ki=0.5, dt=0.02) if steer_gov else None
+    if gov is not None:
+        print("[record] steer-governor 开启:模型只出 1D steer,kp=%.4g ki=%.4g dt=%.4g target=%.4g"
+              % (gov.kp, gov.ki, gov.dt, gov.target))
 
     out = open(args.out, "w")
     recorded = 0
@@ -160,6 +182,8 @@ def record(args):
     for ep in range(args.episodes):
         seed = args.seed + ep
         handler.reset(seed=seed)
+        if gov is not None:
+            gov.reset()
         obs_b, _, _, info = handler.observe()
         frame_key = handler.steps_since_reset  # observe 后立刻捕获(predict 期间会前进)
         assert frame_key == 1
@@ -172,9 +196,17 @@ def record(args):
         step = 0
         done = False
         while step < args.steps and not done:
-            recent.append(np.asarray(action, dtype=np.float32).copy())
+            if gov is not None:
+                fv, tgt = info.get("forward_vel"), info.get("speed_target")
+                if fv is None or tgt is None:
+                    raise RuntimeError("steer-governor 需要 info['forward_vel'] 与 info['speed_target']")
+                # 用产生当前模型输入的最近 info 展开 3D;inflight 记这条实际发出的 3D 命令
+                send_action = gov.update(fv, float(action[0]), target=tgt)
+            else:
+                send_action = action
+            recent.append(np.asarray(send_action, dtype=np.float32).copy())
             del recent[:-2]  # maxlen=2
-            ctl.take_action(action)
+            ctl.take_action(send_action)
             obs_b, _, done, info = handler.observe()
             step += 1
             frame_key = handler.steps_since_reset  # TOCTOU 修复:predict 前捕获帧号
@@ -205,12 +237,19 @@ def main():
                     help="固定目标速度(写入 conf 与 jsonl speed_target,模型需对应 9+4=13 维)")
     ap.add_argument("--enable-brake", action="store_true", default=False,
                     help="模型为 3D [steer,throttle,brake] 且环境开启 enable_brake")
+    ap.add_argument("--steer-governor", "--speed-governor", dest="steer_governor",
+                    action="store_true", default=False,
+                    help="1D steer 模型 + dt=0.02 PI 纵向展开(隐含 enable_brake,需 --speed-target;jsonl action 仍为 1D)")
     args = ap.parse_args()
 
     if args.unit:
         sys.exit(unit_check())
     if args.speed_target is not None and args.speed_target <= 0:
         ap.error("--speed-target must be > 0")
+    try:
+        validate_record_args(args)
+    except ValueError as exc:
+        ap.error(str(exc))
     if not args.model:
         ap.error("--model required (unless --unit)")
     sys.exit(record(args))

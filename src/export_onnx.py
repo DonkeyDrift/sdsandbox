@@ -13,9 +13,9 @@ GymDonkeyCar/gym_donkeycar/envs/donkey_sim.py 的 observe()):
   [7] 0.0(保留)
 真车侧必须按同样公式归一化后再喂 ONNX。
 
-输出 2 或 3 维:[steering, throttle(, brake)]——steering ∈ [-1,1](左正),
-throttle ∈ [0,1],brake ∈ [0,1]。ONNX 内部已含 SB3 的 clip(GaussianPolicy 确定性动作 =
-网络 mean 后 clip 到 action_space),直接输出物理量,无需再线性变换。
+输出 1、2 或 3 维:1D 为 [steering](配外部 PI 接管纵向),2/3D 为 [steering, throttle(, brake)]
+——steering ∈ [-1,1](左正),throttle ∈ [0,1],brake ∈ [0,1]。ONNX 内部已含 SB3 的
+clip(GaussianPolicy 确定性动作 = 网络 mean 后 clip 到 action_space),直接输出物理量,无需再线性变换。
 
 用法:python3 src/export_onnx.py --model <冠军.zip> --out outputs/rl_export/champion.onnx
 """
@@ -68,8 +68,8 @@ def export_model(model_path, out_path):
         "导出只支持状态量 8/9/12/13 维观测模型(MlpPolicy),vision CNN 请走 torch.jit"
     obs_dim = obs_shape[0]
     act_shape = model.action_space.shape
-    assert isinstance(act_shape, tuple) and act_shape in ((2,), (3,)), \
-        "导出只支持 2/3 维连续动作"
+    assert isinstance(act_shape, tuple) and act_shape in ((1,), (2,), (3,)), \
+        "导出只支持 1/2/3 维连续动作"
     act_dim = act_shape[0]
 
     wrapped = ExportPolicy(model.policy).eval()
@@ -108,7 +108,9 @@ def export_model(model_path, out_path):
             ("a_{k-2}.steer", "次近一步策略输出转向"),
             ("a_{k-2}.throttle", "次近一步策略输出油门"),
         ]
-    action_spec = ["steering [-1,1] 左正", "throttle [0,1]"]
+    action_spec = ["steering [-1,1] 左正"]
+    if act_dim >= 2:
+        action_spec.append("throttle [0,1]")
     if act_dim == 3:
         action_spec.append("brake [0,1]")
     spec = {

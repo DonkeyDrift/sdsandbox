@@ -1,7 +1,7 @@
 # DonkeySim C++ 推理客户端(macOS arm64)
 
 量化异步控制协议(TcpCarHandler `ctl_step_ms` 相位协议)的 C++ 推理客户端。
-控制环:收遥测(阻塞等下一帧)→ 构造 8/9/12/13 维 obs → ONNX Runtime 推理 → 发 control(2 或 3 维,3 维含 brake)。
+控制环:收遥测(阻塞等下一帧)→ 构造 8/9/12/13 维 obs → ONNX Runtime 推理 → 发 control(模型输出 1/2/3 维;1D 仅 steer,无 PI 时 throttle/brake 发 0,只用于探针)。
 
 可选观测段顺序固定为 `[base8, target/10(目标模型自动开启), inflight4(若模型为 12/13 维)]`;
 inflight 始终只含 steer/throttle。gate2 对带目标模型逐行读取 jsonl 的非 null `speed_target`
@@ -42,8 +42,17 @@ cmake --build build_cpp -j
 
 三个必须逐比特镜像的坑(一致性门实测踩出,详见下「协议坑」):
 
-1. **forward_vel 用上一帧的 roll/pitch/yaw 和 vel**:`on_telemetry` 先算
-   forward_vel 再更新 vel/姿态——第一帧恒 0。
+1. **forward_vel 用 staged 当前遥测值**（fork `donkey_sim.py` `_validated_telemetry_updates`，
+   2026-12 后语义）：本消息含 `pitch/yaw/roll` 或 `vel_x/vel_y/vel_z` 则用当前消息值，缺某字段才回退
+   handler 旧值，先算好 `forward_vel` 再统一提交 `updates`——不再滞后一帧，第一帧也不再恒 0。
+   C++ `ObsState::on_telemetry` 必须同样用 staged 值计算，否则 `obs[2]` 与 PI 反馈都会慢一帧。
+   非遥测终止事件（fork `fns` 的 `missed_checkpoint`、`DQ`，以及断流前 `aborted`）：`SimClient::next_telemetry()`
+   不再丢弃非遥测 JSON，而是按到达顺序存入队列；`main.cpp::next_telemetry_synced` 在把当前遥测喂给
+   `ObsState::on_telemetry` 前先按序执行 `ObsState::on_non_telemetry`（missed/DQ 先置标志，再由当前遥测末尾的
+   `determine_episode_over` 判终止，与 fork 接收线程顺序一致）。gate4/gate5 共用 `run_episode` 因此判
+   `done=st.over`（计 crash/非 success），`reason` 附 `missed_ckpt/dq` 标志，`GATE4_JSON` 逐局附
+   `missed_checkpoint/dq/aborted` 字段；每局 `clear_episode()` 清零这些标志。`mountain_track` 当前 Unity 脚本
+   未发送 missed/DQ（已 grep 确认），但协议与客户端逻辑均按 fork 完整支持。
 2. **quaternion rotate 的 +v 项**:`rotate_vec(q,[0,0,1])` 的 z 分量是
    `1 + uvz*2q3 + uuvz*2`,不是 `0 + ...`(漏掉 v[2]=1 会得到一个 z≈0 的错误
    forward,低速时 obs[2] 差一个量级)。
@@ -154,7 +163,21 @@ crashes=6/9,laps=0。
 `u=kp*err+ki*integral`;`u>=0` 发 `throttle=min(1,u),brake=0`,否则发 `throttle=0,brake=min(1,-u)`。
 预注册默认常量 **kp=1.0、ki=0.5、dt=0.02**(另有 `--gov-kp/--gov-ki/--gov-dt` 可显式覆盖,验收用默认值即可)。
 
-- 搭配模型:13D obs / 3D act 的 `outputs/rl_export/speedcmd_brake.onnx` + `--speed-target 1.5 --obs-inflight --ctl-step 20`。
+- 搭配模型:13D obs / 3D act 的 `outputs/rl_export/speedcmd_brake.onnx`,或 STEERGOV 13D obs / 1D act 的
+  1D steer 模型(`steer=act[0]`),参数均配 `--speed-target <v> --obs-inflight --ctl-step 20` 与 `--speed-governor`。
+  1D 模型若不带 `--speed-governor` 运行,gate4 会以 `throttle=0, brake=0` 运行并在启动日志标注 probe-only(非驾驶验收);
+  gate2 对模型全部 `act_dim` 维逐一比对(1D 模型要求录制 `action` 同为 1D)。1D 模型配 `--speed-governor` 回放时,gate2 在 obs 比对之后用当前 `st.forward_vel/st.speed_target` 和同一 PI 公式(`--gov-kp/--gov-ki/--gov-dt`,默认 1.0/0.5/0.02)计算实际 throttle 并 `record_action(steer, throttle)`,每 episode 清积分——因此 13D obs 的 inflight 段可与带 PI 的 1D 录制逐帧对齐;无 `--speed-governor` 的旧 1D 路径 inflight throttle 记 0,2D/3D 路径不变。
+
+1D+PI gate2 的真实录制与离线回放配对命令(录制需先有 sim;回放本身离线):
+
+```bash
+python3 src/cpp_client/inflight_record.py --port <录制sim端口> --steer-governor --speed-target 1.5 \
+  --model outputs/rl_steergov_<a|b>.zip --out outputs/steergov_replay.jsonl \
+  --steps 600 --episodes 3 --seed 8100
+# jsonl action 是模型原始 1D steer,obs inflight 是实际发出的 PI 展开后 steer/throttle,conf 自动 enable_brake
+build_cpp/dkcpp gate2 --onnx outputs/rl_export/steergov_<a|b>.onnx \
+  --jsonl outputs/steergov_replay.jsonl --speed-governor
+```
 - 在飞历史与统计:`st.record_action(act[0], 实际 throttle)` 记录实际发出的 steer/throttle(brake 不进 inflight),
   使下一步 obs 的 inflight 段反映执行意图;gate4 JSON 顶层增加 `speed_governor/kp/ki/dt`,逐局含按实际动作统计的 `mean_throttle/mean_brake`。
 - **裁决口径不变**:`gate_pass` 只在模型带目标维且 `speed_target==1.5` 时按三项门计算 true/false,
