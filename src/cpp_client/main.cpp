@@ -148,6 +148,10 @@ struct Args {
     bool obs_inflight = false;  // INFLIGHT 实验:观测含在飞指令
     bool has_speed_target = false;
     double speed_target = 1.5;
+    bool speed_governor = false;  // SPEEDGOV:仅 gate4,模型出 steer + PI 纵向接管油门/刹车
+    double gov_kp = 1.0;
+    double gov_ki = 0.5;
+    double gov_dt = 0.02;
 };
 
 static Args parse_args(int argc, char** argv) {
@@ -166,10 +170,16 @@ static Args parse_args(int argc, char** argv) {
         else if (k == "--max-steps") a.max_steps = std::stoi(next());
         else if (k == "--obs-inflight") a.obs_inflight = true;
         else if (k == "--speed-target") { a.speed_target = std::stod(next()); a.has_speed_target = true; }
+        else if (k == "--speed-governor") a.speed_governor = true;
+        else if (k == "--gov-kp") a.gov_kp = std::stod(next());
+        else if (k == "--gov-ki") a.gov_ki = std::stod(next());
+        else if (k == "--gov-dt") a.gov_dt = std::stod(next());
         else throw std::runtime_error("unknown arg: " + k);
     }
     if (a.has_speed_target && a.speed_target <= 0.0)
         throw std::runtime_error("--speed-target must be > 0");
+    if (a.gov_dt <= 0.0)
+        throw std::runtime_error("--gov-dt must be > 0");
     return a;
 }
 
@@ -391,11 +401,29 @@ static int gate3(const Args& a) {
 }
 
 // ---------------- gate4:驾驶验收 ----------------
+struct SpeedGovernor {
+    double target = 1.5;
+    double kp = 1.0;
+    double ki = 0.5;
+    double dt = 0.02;
+    double integral = 0.0;
+
+    std::array<double, 2> update(double forward_vel) {
+        const double err = target - forward_vel;
+        integral = std::clamp(integral + err * dt, -2.0, 2.0);
+        const double u = kp * err + ki * integral;
+        if (u >= 0.0) return {std::min(1.0, u), 0.0};
+        return {0.0, std::min(1.0, -u)};
+    }
+};
+
 struct EpResult {
     double reward = 0.0;
     int steps = 0;
     double speed_sum = 0.0;
     double mean_speed = 0.0;
+    double throttle_sum = 0.0;
+    double mean_throttle = 0.0;
     double brake_sum = 0.0;
     double max_brake = 0.0;
     double low_n = 0;
@@ -407,10 +435,11 @@ struct EpResult {
 };
 
 static EpResult run_episode(dk::SimClient& c, dk::Policy& policy, dk::ObsState& st, long seed,
-                            double lateral, int max_steps) {
+                            double lateral, int max_steps, SpeedGovernor* gov = nullptr) {
     send_reset(c, seed, lateral);
     drain(c, 1.0);
     st.clear_episode();
+    if (gov != nullptr) gov->integral = 0.0;
     json first = c.next_telemetry();
     st.on_telemetry(first);
     auto obs = st.obs_vector();
@@ -418,9 +447,15 @@ static EpResult run_episode(dk::SimClient& c, dk::Policy& policy, dk::ObsState& 
     out.reason = "max_steps";
     while (out.steps < max_steps) {
         auto act = policy.infer(obs);
-        st.record_action(act[0], act[1]);  // 在飞历史只记 steer/throttle
-        const double brake = act.size() >= 3 ? static_cast<double>(act[2]) : 0.0;
-        send_control(c, act[0], act[1], brake);
+        double throttle = static_cast<double>(act[1]);
+        double brake = act.size() >= 3 ? static_cast<double>(act[2]) : 0.0;
+        if (gov != nullptr) {
+            const auto tb = gov->update(st.forward_vel);
+            throttle = tb[0];
+            brake = tb[1];
+        }
+        st.record_action(act[0], static_cast<float>(throttle));  // 在飞历史记实际发出的 steer/throttle
+        send_control(c, act[0], throttle, brake);
         json t = c.next_telemetry();
         st.on_telemetry(t);
         bool done = st.over;
@@ -429,6 +464,7 @@ static EpResult run_episode(dk::SimClient& c, dk::Policy& policy, dk::ObsState& 
         out.reward += r;
         out.steps++;
         out.speed_sum += st.speed;
+        out.throttle_sum += throttle;
         out.brake_sum += brake;
         out.max_brake = std::max(out.max_brake, brake);
         if (std::fabs(st.speed) < 0.2) out.low_n += 1.0;
@@ -445,6 +481,7 @@ static EpResult run_episode(dk::SimClient& c, dk::Policy& policy, dk::ObsState& 
         }
     }
     out.mean_speed = out.speed_sum / std::max(out.steps, 1);
+    out.mean_throttle = out.throttle_sum / std::max(out.steps, 1);
     out.parked = out.mean_speed < 1.0;
     out.crash = out.reason.rfind("terminated", 0) == 0;
     out.success = !out.parked && !out.crash && out.steps >= max_steps;
@@ -467,14 +504,25 @@ static int gate4(const Args& a) {
               << "\n";
     dk::ObsState st;
     setup_obs(st, a, policy.obs_dim());
+    SpeedGovernor gov;
+    gov.target = a.speed_target;
+    gov.kp = a.gov_kp;
+    gov.ki = a.gov_ki;
+    gov.dt = a.gov_dt;
+    SpeedGovernor* gov_ptr = a.speed_governor ? &gov : nullptr;
+    if (a.speed_governor) {
+        std::cout << "[gate4] speed_governor=on kp=" << gov.kp << " ki=" << gov.ki
+                  << " dt=" << gov.dt << " target=" << gov.target << "\n";
+    }
     std::vector<EpResult> eps;
     json per_ep = json::array();
     long seed = a.seed_base;
     for (int e = 0; e < a.episodes; ++e, ++seed) {
-        EpResult r = run_episode(c, policy, st, seed, lats[e], a.max_steps);
+        EpResult r = run_episode(c, policy, st, seed, lats[e], a.max_steps, gov_ptr);
         per_ep.push_back({
             {"ep", e}, {"seed", seed}, {"reward", r.reward}, {"steps", r.steps},
             {"speed_sum", r.speed_sum}, {"mean_speed", r.mean_speed},
+            {"mean_throttle", r.mean_throttle},
             {"brake_sum", r.brake_sum}, {"mean_brake", r.brake_sum / std::max(r.steps, 1)},
             {"max_brake", r.max_brake},
             {"lowspeed_frac", r.low_n / std::max(r.steps, 1)},
@@ -484,6 +532,8 @@ static int gate4(const Args& a) {
         eps.push_back(r);
         std::cout << "[gate4] ep" << e << " seed=" << seed << " reward=" << r.reward
                   << " steps=" << r.steps << " mean_speed=" << r.mean_speed
+                  << " mean_throttle=" << r.mean_throttle
+                  << " mean_brake=" << (r.brake_sum / std::max(r.steps, 1))
                   << " max_brake=" << r.max_brake << " lap=" << r.lap
                   << (r.parked ? " PARKED" : "") << " -> " << r.reason << "\n";
     }
@@ -542,7 +592,10 @@ static int gate4(const Args& a) {
         {"obs_dim", policy.obs_dim()}, {"action_dim", policy.act_dim()},
         {"ctl_step_ms", a.ctl_step},
         {"seed_base", a.seed_base}, {"max_steps", a.max_steps},
-        {"park_epsilon", 1.0}, {"gate_pass", gate_pass}, {"per_episode", per_ep},
+        {"park_epsilon", 1.0}, {"gate_pass", gate_pass},
+        {"speed_governor", a.speed_governor},
+        {"kp", a.gov_kp}, {"ki", a.gov_ki}, {"dt", a.gov_dt},
+        {"per_episode", per_ep},
     };
     std::cout << "GATE4_JSON " << summary.dump() << "\n";
     return 0;

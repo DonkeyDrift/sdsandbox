@@ -145,3 +145,56 @@ crashes=6/9,laps=0。
 
 (若要把主门推过线,杠杆在策略/课程侧——10ms 死时间专项训练或更宽 jitter
 覆盖——不在工程客户端,超出本任务范围。)
+
+## SPEEDGOV 可选纵向 PI 接管(仅 gate4,默认关)
+
+`--speed-governor` **只对 gate4 生效**(gate2/gate3/gate5 不受影响),不配该旗标时控制逻辑不变。
+开启后 **RL 模型只负责转向 `act[0]`,PI 控制器接管油门/刹车**(与 `speed_target` 配合):
+`err=speed_target-forward_vel`,`integral=clamp(integral+err*dt,-2,2)`(每局清零),
+`u=kp*err+ki*integral`;`u>=0` 发 `throttle=min(1,u),brake=0`,否则发 `throttle=0,brake=min(1,-u)`。
+预注册默认常量 **kp=1.0、ki=0.5、dt=0.02**(另有 `--gov-kp/--gov-ki/--gov-dt` 可显式覆盖,验收用默认值即可)。
+
+- 搭配模型:13D obs / 3D act 的 `outputs/rl_export/speedcmd_brake.onnx` + `--speed-target 1.5 --obs-inflight --ctl-step 20`。
+- 在飞历史与统计:`st.record_action(act[0], 实际 throttle)` 记录实际发出的 steer/throttle(brake 不进 inflight),
+  使下一步 obs 的 inflight 段反映执行意图;gate4 JSON 顶层增加 `speed_governor/kp/ki/dt`,逐局含按实际动作统计的 `mean_throttle/mean_brake`。
+- **裁决口径不变**:`gate_pass` 只在模型带目标维且 `speed_target==1.5` 时按三项门计算 true/false,
+  **1.0/1.8(及无目标模型)一律为 `null`**;gate4 测量完成恒 return 0,**始终解析 `GATE4_JSON` 原始字段**
+  (`success_all/crash_all/mean_speed_all` 等),不能只看 `gate_pass` 或退出码。
+
+前置有窗 sim:`build/donkey_sim.app/Contents/MacOS/donkey_sim --rl --port 9732`(每批建议全新实例,清理按端口 `lsof -ti:9732 | xargs kill`)。
+
+```bash
+# 8000 域标定(5 局)
+build_cpp/dkcpp gate4 --port 9732 --ctl-step 20 --onnx outputs/rl_export/speedcmd_brake.onnx \
+  --speed-governor --speed-target 1.5 --obs-inflight --seed-base 8000 --episodes 5 --max-steps 2500
+
+# 正式验收:8100x50 与 8200x25(各自新 sim 实例串行执行)
+build_cpp/dkcpp gate4 --port 9732 --ctl-step 20 --onnx outputs/rl_export/speedcmd_brake.onnx \
+  --speed-governor --speed-target 1.5 --obs-inflight --seed-base 8100 --episodes 50 --max-steps 2500
+build_cpp/dkcpp gate4 --port 9732 --ctl-step 20 --onnx outputs/rl_export/speedcmd_brake.onnx \
+  --speed-governor --speed-target 1.5 --obs-inflight --seed-base 8200 --episodes 25 --max-steps 2500
+
+# 性能门(60s,gate3 不启用 PI)
+build_cpp/dkcpp gate3 --port 9732 --ctl-step 20 --seconds 60 \
+  --onnx outputs/rl_export/speedcmd_brake.onnx --speed-target 1.5 --obs-inflight
+```
+
+实测结论(2026-12-27,详见 `outputs/rl_journal.md` `[SPEEDGOV]` 与 `outputs/speedgov_eval/`):
+标定 8000×5 一次通过冻结常量;正式合并 75 局 **success 94.67%(71/75,Wilson95 [0.8707,0.9791])、
+crash 5.33%(4/75,Wilson95 [0.0209,0.1293])、mean_speed_all 1.52338、parked 0**,双域均过门
+(8100:0.96/0.04/1.52412;8200:0.92/0.08/1.52191);gate3 **p95=0.0975ms**、over_20ms=0% → PASS。
+
+Python 伴随录帧(`src/rl_eval.py` 同款 `--speed-governor`,常量/公式一致,每 reset 清积分,
+steer 取模型输出,实际 3D 动作经 `ActionDelayWrapper` 故 obs inflight 为实际 steer/throttle;
+**必须同时带 `--speed-target` 与 `--enable-brake`**,否则报错退出):
+
+```bash
+python3 src/rl_eval.py --model outputs/rl_speedcmd_brake.zip --port 9732 \
+  --episodes 2 --max-steps 2500 --seed-base 8100 --ctl-step 20 --obs-inflight \
+  --enable-brake --speed-target 1.5 --speed-governor \
+  --record outputs/rec_speedgov_python_8100 --json
+# 8200 域改 --seed-base 8200 --record outputs/rec_speedgov_python_8200(建议另起全新 sim)
+```
+
+**边界**:Python 录帧是独立 sim 实例上的独立 episode,**不是 C++ `dkcpp` 原局的画面/轨迹**,
+仅供蒙太奇视觉复核,不参与也不改变 C++ `GATE4_JSON` 门判定。

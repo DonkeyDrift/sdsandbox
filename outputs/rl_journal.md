@@ -1911,3 +1911,88 @@ mycar 环路(donkeycar 部署栈) **无 cte 终止**——车可越界再回,不
    清理（先 TERM 后确认，必要时 KILL），全程未用 `pkill`。
 4. 结束后复查 9710–9713 / 9720–9723 / 9730 / 9731 / 9091 全部 FREE，`ps` 无 `donkey_sim`/`rl_train.py`/
    `inflight_record.py` 残留。未 commit、未 push、未改预注册配方、未改 `TcpCarHandler.cs`，未做 gate4。
+
+## [SPEEDCMD] 主臂 1.5 C++ 正式终验（gate4 双域 + gate3 + Python 伴随录帧）（2026-12-27）
+
+### 先决、模型与执行边界
+- 起测前无 `rl_train`/`rl_eval`/`donkey_sim`/`dkcpp` 进程；9732 与 9091 均无 LISTEN；全程 9091 未连接/未触碰。
+- sha256：`outputs/rl_speedcmd_brake.zip` = `578657cabab990b5006cfd18af0d9e6d9bb02a58420442769bcc673d38e4b81e`；
+  `outputs/rl_export/speedcmd_brake.onnx` = `c92d540fdc7e12bdb0a355f6f4a79b8c46765c16889e407f34c58b886c369d1e`（与阶段1记录一致）。
+- 完整 manifest（含 sha256、命令、代码 git 状态）：`outputs/speedcmd_eval/manifest.json`；gate4 解析汇总 JSON：`outputs/speedcmd_eval/gate4_summary.json`。
+- C++ sim 全部为**有窗** `build/donkey_sim.app/Contents/MacOS/donkey_sim --rl --port 9732`（无 `-nographics`、无 `-batchmode`，`caffeinate -dims` 包裹），每批新实例：
+  批1 PID 97903、批2 PID 2214、gate3 PID 4660；跑完均按 `lsof -tiTCP:9732 -sTCP:LISTEN` TERM 清理。未用 `pkill`，未 commit/push，未改训练/评测代码，未跑对照臂或 1.8。
+- 注：C++ gate4 批次执行不依赖 Python `gym_donkeycar`（纯 C++ ONNX + socket）；期间主智能体在 fork 仓库做的 rebase 于 05:21–05:23 完成（`e87f102`），Python 伴随录帧在该干净版本上运行。journal 此条追加前，主智能体已将此前阶段1 journal 收入提交 `1f2598e`；本条由子智能体追加、未提交。
+
+### gate4 原始字段聚合（解析 `GATE4_JSON`，非仅看 exit code / `gate_pass`；门=合并及分域 success>=80%、crash_all<=20%、mean_speed_all∈[1.35,1.65]）
+
+| 批次 / 日志路径 | n | success_all | crash_all | parked_all | mean_speed_all | mean_speed_valid | laps | crash Wilson95 | 域门判定 |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---|
+| 8100x50：`outputs/speedcmd_eval/brake_1.5_8100x50.log`（逐局行 2–51，GATE4_JSON 行 53） | 50 | 1.0000 (50/50) | 0.0000 (0) | 0.0000 | 1.158733 | 1.158733 | 46 | [6.94e-18, 0.071348] | **FAIL**（仅 mean_speed_all<1.35） |
+| 8200x25：`outputs/speedcmd_eval/brake_1.5_8200x25.log`（逐局行 2–26，GATE4_JSON 行 28） | 25 | 1.0000 (25/25) | 0.0000 (0) | 0.0000 | 1.159699 | 1.159699 | 23 | [1.39e-17, 0.133192] | **FAIL**（仅 mean_speed_all<1.35） |
+| **合并** | 75 | 1.0000 (75/75) | 0.0000 (0) | 0.0000 | 1.159055 | 1.159055 | 69 | [3.47e-18, 0.048724] | **FAIL** |
+
+- 精确值：8100 域 `mean_speed_all=mean_speed_valid=1.1587326983615214`，Wilson95 上界 `0.07134759913335872`；8200 域 `mean_speed_all=1.1596993964628166`，Wilson95 上界 `0.13319225093904846`；合并 `mean_speed_all=1.1590549310619527`，Wilson95 `[3.469446951953614e-18, 0.04872384248280587]`。
+- 逐局完整性与健康度：两批命令严格为任务书原命令（`--ctl-step 20 --obs-inflight --speed-target 1.5 --max-steps 2500`，seed-base 8100/8200，episodes 50/25）。两批均 exit 0（`dkcpp gate4` 为测量语义恒 return 0，内置 `gate_pass=false` 与手工判定一致），无连接断开/协议异常/重跑；75/75 局全部跑满 `steps=2500`，种子逐一等于 `seed_base+i`，`per_episode` 条数等于 `n`，`obs_dim=13 action_dim=3 has_speed_target=true ctl_step_ms=20`。sim 日志 `send_fps=50.0`、`tx_drop=0`。
+- 未过门细节：成功率/撞车/停车全过且 75 局全存活满 2500 步，但平均速度稳定低于目标——8100 域逐局 mean_speed 范围 1.1297–1.1924（中位 1.1560，平均 mean_brake 0.5770），8200 域范围 1.1374–1.1844（中位 1.1581，平均 mean_brake 0.5837），模型在 target=1.5 下长期保持 ~0.58 平均刹车把速度压在 ~1.16 m/s，低于 1.35 下界。
+- **halloffame 快照状态：未过 C++ 门 → 未复制** `outputs/rl_halloffame/SPEEDCMD_1M_brake_obs13_act3_8100x50_8200x25_candidate.zip`（已核实文件不存在）。
+
+### gate3 性能门（同模型 20ms 60s，日志 `outputs/speedcmd_eval/brake_gate3.log`）——PASS
+- 命令：`build_cpp/dkcpp gate3 --port 9732 --ctl-step 20 --seconds 60 --onnx outputs/rl_export/speedcmd_brake.onnx --speed-target 1.5 --obs-inflight`（全新有窗 sim PID 4660，exit 0）。
+- 帧数 3001；处理环 `recv->send incl onnx`：**p50=0.074791ms、p95=0.117208ms、p99=0.200459ms**，超 20ms 界 **over_20ms=0%**（门 p95<6ms 且超界<2% → **PASS**）。ONNX infer p50=0.053208ms / p95=0.078709ms；telemetry cycle mean=19.9956ms（p50=16.8562 / p99=26.5515ms）。
+
+### Python 伴随录帧（非 C++ 原局，仅供蒙太奇复核）
+- 边界声明：以下由 **Python `src/rl_eval.py` + SB3 PPO 加载 `outputs/rl_speedcmd_brake.zip`** 在**全新有窗 sim**（PID 4826 / 4979）异步执行，**不是** C++ `dkcpp` 的原始 episode 画面，不参与也不改变上面的 C++ gate4 判定。参数：异步（`sync_mode=False`，未传 `--sync`/`--launch-sim`）、`--ctl-step 20 --obs-inflight --enable-brake --speed-target 1.5 --max-steps 2500 --episodes 2`，分别 `--seed-base 8100` 与 `8200`，`--record` 使遥测强制 `img_enc=JPG`（日志确认 {'img_enc': 'JPG', 'img_w': 160, 'img_h': 120}），obs 经 `ActionDelayWrapper(delay=0, jitter=0, obs_inflight=True)` 13 维。
+- 8100 输出：`outputs/rec_speedcmd_brake_python_8100`（`ep00_seed8100_survive`、`ep01_seed8101_survive`）；日志 `outputs/speedcmd_eval/rec_python_8100.log`。两局均满 2500 步、未 terminated，`mean_speed=1.178/1.144`，帧差 5.59/6.07；每局末 24 帧 JPG（120×160，像素 std 38.7–40.3，`zero_frames=0`）+ `montage.jpg`(1280×960) + 完整 `meta.json`。
+- 8200 输出：`outputs/rec_speedcmd_brake_python_8200`（`ep00_seed8200_survive`、`ep01_seed8201_survive`）；日志 `outputs/speedcmd_eval/rec_python_8200.log`。两局均满 2500 步、未 terminated，`mean_speed=1.175/1.162`，帧差 5.52/5.53；每局末 24 帧 JPG（120×160，像素 std 41.3–53.7，`zero_frames=0`）+ `montage.jpg`(1280×960) + 完整 `meta.json`。
+
+### 收尾核查
+- 所有自起 sim 均按端口清理；复核 9732 与 9091 均无 LISTEN，`ps` 无残留 `donkey_sim`/`dkcpp`/`rl_train`/`rl_eval` 进程。
+- 未 commit、未 push；未改训练/评测代码；未跑对照臂或 1.8 目标。
+
+## [SPEEDGOV] 实现与离线先决（2026-12-27）
+
+- 目标：保留 `outputs/rl_speedcmd_brake.zip` 的 RL 转向（ONNX `act[0]`），用可选 PI 纵向控制器接管油门/刹车，修正 SPEEDCMD 主臂 mean_speed≈1.159（低于 1.35 下界）的唯一失败项。不改模型权重、不改 ONNX、不改 fork / `rl_train.py` / Unity / `TcpCarHandler.cs`，不 commit/push。
+- 预注册常量：kp=1.0、ki=0.5、dt=0.02，积分每局清零并 clamp[-2,2]；err=speed_target-forward_vel，integral+=err*dt，u=kp*err+ki*integral；u>=0 → throttle=min(1,u),brake=0，否则 throttle=0,brake=min(1,-u)。
+- C++（`src/cpp_client/main.cpp`）：新增显式 `--speed-governor`（可选 `--gov-kp/--gov-ki/--gov-dt`，默认即预注册值），**仅 gate4 生效**（gate5 显式传 nullptr，gate2/gate3 不变）。override 后调用 `st.record_action(act[0], actual_throttle)` 使 inflight 反映实际发出的 steer/throttle；gate4 JSON 顶层新增 `speed_governor/kp/ki/dt`，`per_episode` 新增 `mean_throttle`（`mean_brake` 本就已用实际 brake 统计），逐局 stdout 打印 `mean_throttle/mean_brake`。默认关闭时不走 PI 分支。已重建 `build_cpp/dkcpp` 与 `src/cpp_client/build/dkcpp`。
+- Python（`src/rl_eval.py`）：新增同款 `SpeedGovernor`（常量与公式逐行一致）与 `--speed-governor`，每 reset 清积分；开启需同时存在 `--speed-target` 与 `--enable-brake`（否则 SystemExit 且不连 sim）；steer 取 `model_action[0]`，实际 3D `[steer,thr,brk]` 传入 `ActionDelayWrapper(delay=0, jitter=0, obs_inflight=args.obs_inflight)`，obs inflight 段因而为实际 steer/throttle。默认路径不包装、动作原样透传。
+- 离线验证：Python 单测 `python3 -m unittest src.test_rl_eval src.test_speed_target_brake -v` **23 tests OK**（日志 `outputs/speedgov_eval/py_unittest.log`），覆盖默认路径、参数门禁、PI 两分支/油门与刹车上限、积分正负限幅及 u 使用限幅后积分、reset 清零、3D 动作过 wrapper 后 inflight 反馈实际 steer/throttle。C++ gate2 回归 PASS：`speedcmd_brake.onnx`（obs=13,act=3）对 `outputs/speedcmd_run/replay_brake.jsonl`（1002 帧）`max_obs_diff=0`、`max_act_diff=1.01328e-06`；带 `--speed-governor` 旗标回放同样 PASS（`outputs/speedgov_eval/cpp_gate2_*.log`）。
+
+## [SPEEDGOV] 标定结果（8000 域 5 局，预注册常量一次冻结）（2026-12-27）
+
+- 环境：`build/donkey_sim.app/Contents/MacOS/donkey_sim --rl --port 9732`（有窗，无 `-nographics`/`-batchmode`，PID 5829，`caffeinate -dims` 包裹）；全程未触碰 9091。
+- 命令：`build_cpp/dkcpp gate4 --port 9732 --ctl-step 20 --episodes 5 --seed-base 8000 --max-steps 2500 --onnx outputs/rl_export/speedcmd_brake.onnx --speed-governor --speed-target 1.5 --obs-inflight`（exit 0；日志 `outputs/speedgov_eval/calib_8000x5_kp1.0_ki0.5.log`）。
+- 常量：**kp=1.0、ki=0.5、dt=0.02**（预注册值，标定 1 次通过，调整次数 0/1，未使用调整额度，正式即冻结此常量）。
+- 结果：5/5 局跑满 2500 步，`success_all=1.0`、`crash_all=0/5`、`parked_all=0`，`mean_speed_all=mean_speed_valid=1.5305969`（在 [1.35,1.65] 内，且接近 1.5 目标）；逐局 mean_speed 1.5231–1.5443（中位 1.5254），逐局 `mean_throttle` 0.2304–0.2513、`mean_brake` 0.0030–0.0051（模型原先 ~0.58 的持续刹车被消除，非靠深刹车压速），`lowspeed_frac` 仅 0.0016–0.0020（每局约 4–5 个起步帧），无持续低速振荡；5 局各完成 1 圈（laps=5），每局 reward 3037.6–3141.6。判据全部满足 → 冻结常量进入正式验收。
+
+## [SPEEDGOV] 正式验收通过（C++ 双域 gate4 + gate3 + Python 伴随录帧，常量 kp=1.0/ki=0.5/dt=0.02）（2026-12-27）
+
+### 执行边界与快照
+- 常量冻结：kp=1.0、ki=0.5、dt=0.02（8000 标定 1 次通过，未调参）；C++ 命令逐批为 `build_cpp/dkcpp gate4 --port 9732 --ctl-step 20 --onnx outputs/rl_export/speedcmd_brake.onnx --speed-governor --speed-target 1.5 --obs-inflight --seed-base <8100|8200> --episodes <50|25> --max-steps 2500`。每批**全新有窗** sim（PID 6166 / 10881，`--rl --port 9732`，无 headless），批间按端口 `lsof -tiTCP:9732 -sTCP:LISTEN` TERM 清理；gate3 亦用全新有窗 sim（PID 12086）。全程 9091 未连接/未触碰，未用 `pkill`。
+- sha256 与 C++ 基线一致：`outputs/rl_speedcmd_brake.zip` = `578657cabab990b5006cfd18af0d9e6d9bb02a58420442769bcc673d38e4b81e`，`outputs/rl_export/speedcmd_brake.onnx` = `c92d540fdc7e12bdb0a355f6f4a79b8c46765c16889e407f34c58b886c369d1e`（模型与 ONNX 未改）。
+- **门过已立即复制快照**：`outputs/rl_halloffame/SPEEDGOV_rlsteer_pi1M_1.5_candidate.zip`（sha256 同为 `578657ca...38e4b81e`；权重不变，PI 在客户端代码中）。
+- 汇总脚本与产物：`outputs/speedgov_eval/analyze_gate4.py` → `outputs/speedgov_eval/gate4_summary.json`；完整 manifest：`outputs/speedgov_eval/manifest.json`。
+
+### C++ gate4 结果（解析 `GATE4_JSON`；Wilson95 用 z=1.959963984540054；门=分域及合并 success_all>=0.80、crash_all<=0.20、mean_speed_all∈[1.35,1.65]，与内置 `gate_pass` 一致）
+
+| 批次 / 日志 | n | success_all (Wilson95) | crash_all (Wilson95) | parked_all | mean_speed_all | mean_throttle / mean_brake（均值） | lowspeed_frac 均值 | laps | 域门 |
+|---|---:|---|---|---:|---:|---|---:|---:|---|
+| 8100×50：`outputs/speedgov_eval/gov_1.5_8100x50.log` | 50 | 0.96 (48/50) [0.8654, 0.9890] | 0.04 (2/50) [0.0110, 0.1346] | 0.0 | 1.524118 | 0.2459 / 0.0039 | 0.00245 | 58 | **PASS** |
+| 8200×25：`outputs/speedgov_eval/gov_1.5_8200x25.log` | 25 | 0.92 (23/25) [0.7503, 0.9778] | 0.08 (2/25) [0.0222, 0.2497] | 0.0 | 1.521912 | 0.2484 / 0.0040 | 0.00317 | 26 | **PASS** |
+| **合并** | **75** | **0.94667 (71/75)** [0.8707, 0.9791] | **0.05333 (4/75)** [0.0209, 0.1293] | **0.0** | **1.523383** | 0.2467 / 0.0039 | 0.00269 | **84** | **PASS** |
+
+- 精确 `mean_speed_all`：8100 = `1.5241176469471767`，8200 = `1.5219123600639546`，合并 = `1.5233825513194363`（`mean_speed_valid` 与 `mean_speed_all` 相等，因 `parked_all=0`）。两域及合并均同时满足三项门，内置 JSON `gate_pass` 两批均为 `true`。相对原模型（success 100%、crash 0%、mean_speed 1.159），牺牲 4 局早段 lateral 越界（4 局均 `hit=none flipped=0 stuck=0`，`cte=-2.53/-2.57/-2.60/-2.58` 超 ±2.5 界，发生在 223–328 步，mean_speed 仍有 1.42–1.46），换来速度从 1.159 提升到 1.523 并落入目标带。
+- **非停车伪存活证据**：75 局 `parked_all=0`，`mean_speed_all=1.523`（>progress_gate 1.0 达 52%，接近 1.5 目标而非低速蹭活）；平均实际油门 0.247、实际刹车仅 0.0039（原模型平均刹车 ~0.58 已完全消除）；平均 `lowspeed_frac` 0.0027（每局约 6.7/2500 步近零速，主要为起步帧）；总 `laps=84`（平均每局 1.12 圈，71 个满步局绝大多数 1–2 圈）；全部存活局单局 mean_speed ≥ 1.42（最低 1.4203 来自早夭局均值，存活满步局集中在 1.52–1.54）。4 局失败也均为行驶中越界终止而非停滞。
+
+### gate3 性能门（60s）——PASS
+- 命令：`build_cpp/dkcpp gate3 --port 9732 --ctl-step 20 --seconds 60 --onnx outputs/rl_export/speedcmd_brake.onnx --speed-target 1.5 --obs-inflight`（exit 0，日志 `outputs/speedgov_eval/gov_gate3.log`）。
+- 3001 帧；`recv->send incl onnx` **p50=0.070875ms、p95=0.097542ms、p99=0.171583ms**，`over_20ms=0%`（门 p95<6ms 且 over<2% → **PASS**）；ONNX infer p50=0.050916ms / p95=0.0685ms；telemetry cycle mean=19.9969ms（p50=16.7621 / p99=25.9571）。
+
+### Python 伴随录帧（独立轨迹，不是 C++ 原局画面）
+- 边界声明：以下由 **Python `src/rl_eval.py` + SB3 PPO 加载 `outputs/rl_speedcmd_brake.zip`（`--speed-governor`）** 在全新有窗 sim（PID 12245 / 12419）异步执行，**是独立伴随 episode，不是上面 C++ `dkcpp` 的同一轨迹**；正式门判定只依据 C++ `GATE4_JSON`，录帧仅供视觉复核。
+- 参数：`--port 9732 --episodes 2 --max-steps 2500 --ctl-step 20 --obs-inflight --enable-brake --speed-target 1.5 --speed-governor --record <目录> --json`（`--seed-base` 分别 8100/8200；异步 `sync_mode=False`；遥测强制 JPG 120×160；3D 实际动作经 `ActionDelayWrapper(delay=0, jitter=0, obs_inflight=True)`，obs 13 维且 inflight 为实际 steer/throttle）。
+- 8100：目录 `outputs/rec_speedgov_python_{8100}` 即 `outputs/rec_speedgov_python_8100`（`ep00_seed8100_survive`、`ep01_seed8101_survive`），日志 `outputs/speedgov_eval/rec_gov_python_8100.log`（exit 0）。两局均 2500 步满步未终止，`mean_speed=1.524/1.530`，`mean_throttle≈0.242`，`mean_brake≈0.0034`，laps=3，distance=76.02/76.39m，帧差 7.25/9.89（≫park_epsilon=2.0），`zero_frames=0`，像素 std 41.0–55.0；末 24 帧 JPG + `montage.jpg`(1280×960) + `meta.json` 齐全。
+- 8200：目录 `outputs/rec_speedgov_python_8200`（`ep00_seed8200_survive`、`ep01_seed8201_survive`），日志 `outputs/speedgov_eval/rec_gov_python_8200.log`（exit 0）。两局均 2500 步满步未终止，`mean_speed=1.537/1.524`，`mean_throttle≈0.24`，`mean_brake≈0.003`，laps=2，distance=76.69/76.08m，帧差 9.95/9.51，`zero_frames=0`，像素 std 39.7–46.7。抽看 montage 可见道路弯道、路缘与背景随时间连续推进，真行驶非静止画面。
+
+### 收尾核查
+- 所有自起 sim 均按端口清理；复核 9732 与 9091 均无 LISTEN，`ps` 无残留 `donkey_sim`/`dkcpp`/`rl_eval.py` 进程。
+- 未 commit、未 push；未改模型/ONNX、fork、`rl_train.py`、Unity 或 `TcpCarHandler.cs`（`TcpCarHandler.cs` 的工作区改动为用户原有改动，本轮未触碰）。

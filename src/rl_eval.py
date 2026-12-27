@@ -212,6 +212,43 @@ def _is_success(steps, reason, parked, max_steps):
             and steps >= max_steps)
 
 
+SPEED_GOV_KP = 1.0
+SPEED_GOV_KI = 0.5
+SPEED_GOV_DT = 0.02
+
+
+class SpeedGovernor:
+    """PI 纵向速度控制器:steer 取模型输出,throttle/brake 由 PI 产生。
+    公式与 C++ gate4 --speed-governor 一致:integral 每局清零并 clamp[-2,2],
+    err=target-forward_vel,u=kp*err+ki*integral,u>=0 给油门否则给刹车。"""
+
+    def __init__(self, target, kp=SPEED_GOV_KP, ki=SPEED_GOV_KI, dt=SPEED_GOV_DT):
+        self.target = float(target)
+        self.kp = float(kp)
+        self.ki = float(ki)
+        self.dt = float(dt)
+        self.integral = 0.0
+
+    def reset(self):
+        self.integral = 0.0
+
+    def update(self, forward_vel, steer):
+        err = self.target - float(forward_vel)
+        self.integral = min(2.0, max(-2.0, self.integral + err * self.dt))
+        u = self.kp * err + self.ki * self.integral
+        if u >= 0.0:
+            throttle, brake = min(1.0, u), 0.0
+        else:
+            throttle, brake = 0.0, min(1.0, -u)
+        return np.array([float(steer), throttle, brake], dtype=np.float32)
+
+
+def validate_speed_governor_args(args):
+    if getattr(args, "speed_governor", False):
+        if args.speed_target is None or not args.enable_brake:
+            raise SystemExit("--speed-governor 要求同时指定 --speed-target 与 --enable-brake")
+
+
 def _build_eval_summary(results, args, model_sha256=None):
     n = len(results)
     valid = [r for r in results if not r["parked"]]
@@ -238,6 +275,9 @@ def _build_eval_summary(results, args, model_sha256=None):
         "max_steps": args.max_steps,
         "per_episode": [{"reward": round(r["reward"], 1), "steps": r["steps"],
                          "mean_speed": round(r["mean_speed"], 3),
+                         **({"mean_throttle": round(r["mean_throttle"], 4),
+                             "mean_brake": round(r["mean_brake"], 4)}
+                            if "mean_throttle" in r and r["mean_throttle"] is not None else {}),
                          "parked": r["parked"], "reason": r["reason"],
                          "seed": seeds[i],
                          "distance_m": (round(r["distance_m"], 3)
@@ -264,6 +304,7 @@ def _build_eval_summary(results, args, model_sha256=None):
             "seed": args.seed,
             "enable_brake": args.enable_brake, "speed_target": args.speed_target,
             "obs_inflight": args.obs_inflight,
+            "speed_governor": getattr(args, "speed_governor", False),
             "model_sha256": model_sha256,
         },
     }
@@ -323,6 +364,8 @@ def parse_args():
                         help="固定目标速度(米/秒),base8 后追加 target/10(默认不加)")
     parser.add_argument("--obs-inflight", action="store_true", default=False,
                         help="观测末尾追加策略最近 2 步 steer/throttle(inflight 只做观测增广,不加动作延迟)")
+    parser.add_argument("--speed-governor", action="store_true", default=False,
+                        help="PI 纵向接管油门/刹车(模型只出 steer),需同时指定 --speed-target 与 --enable-brake")
     return parser.parse_args()
 
 
@@ -330,6 +373,7 @@ def main():
     args = parse_args()
     if args.speed_target is not None and args.speed_target <= 0:
         raise SystemExit("--speed-target 必须 > 0")
+    validate_speed_governor_args(args)
 
     # pilot 模式:强制视觉观测,默认 cam-res 对齐 pilot 原生 (240,320)
     if args.pilot:
@@ -374,10 +418,15 @@ def main():
     print("[rl_eval] 连接 127.0.0.1:%d sync=%s state_obs=%s level=%s" %
           (args.port, args.sync_mode, args.state_obs, args.level))
     env = gym.make(env_id, conf=conf)
-    if args.obs_inflight:
+    if args.obs_inflight or args.speed_governor:
         from rl_train import ActionDelayWrapper
-        env = ActionDelayWrapper(env, delay=0, jitter=0, obs_inflight=True)
-        print("[rl_eval] obs_inflight 开启(纯观测增广,动作延迟 0)")
+        env = ActionDelayWrapper(env, delay=0, jitter=0, obs_inflight=args.obs_inflight)
+        if args.obs_inflight:
+            print("[rl_eval] obs_inflight 开启(纯观测增广,动作延迟 0)")
+    governor = SpeedGovernor(args.speed_target) if args.speed_governor else None
+    if governor is not None:
+        print("[rl_eval] speed_governor 开启: kp=%.4g ki=%.4g dt=%.4g target=%.4g(模型只出 steer)"
+              % (governor.kp, governor.ki, governor.dt, governor.target))
     if args.frame_stack > 0:
         from gymnasium.wrappers import FrameStackObservation
         env = MergeStack(FrameStackObservation(env, stack_size=args.frame_stack))
@@ -418,18 +467,29 @@ def main():
     results = []
     for ep in range(args.episodes):
         ep_seed = (args.seed_base + ep) if args.seed_base is not None else (args.seed + ep)
-        obs, _ = env.reset(seed=ep_seed)
+        obs, info = env.reset(seed=ep_seed)
+        if governor is not None:
+            governor.reset()
         total, steps, reason, spd_sum = 0.0, 0, "max_steps", 0.0
+        thr_sum, brk_sum = 0.0, 0.0
         dist, prev_pos = 0.0, None
         while steps < args.max_steps:
-            action, _ = model.predict(obs, deterministic=True)
+            model_action, _ = model.predict(obs, deterministic=True)
             for _ in range(args.action_repeat):
                 if steps >= args.max_steps:
                     break
+                if governor is not None:
+                    action = governor.update(float(info.get("forward_vel", 0.0)),
+                                             model_action[0])
+                else:
+                    action = model_action
                 obs, reward, terminated, truncated, info = env.step(action)
                 total += reward
                 steps += 1
                 spd_sum += float(info.get("speed", 0.0))
+                if governor is not None:
+                    thr_sum += float(action[1])
+                    brk_sum += float(action[2])
                 prev_pos, dist = _update_distance(prev_pos, info.get("pos"), dist)
                 if terminated or truncated:
                     break
@@ -449,6 +509,9 @@ def main():
                 "ctl_step": args.ctl_step, "frame_stack": args.frame_stack,
                 "state_obs": args.state_obs, "reward": round(total, 1), "steps": steps,
                 "reason": reason, "lap": info.get("lap", 0), "mean_speed": round(mean_speed, 3),
+                "mean_throttle": round(thr_sum / max(steps, 1), 4),
+                "mean_brake": round(brk_sum / max(steps, 1), 4),
+                "speed_governor": bool(args.speed_governor),
             })
         parked = mean_speed < args.progress_gate
         frame_diff = detect_park(rec_dir, args.park_epsilon) if rec_dir else None
@@ -457,7 +520,9 @@ def main():
         success = _is_success(steps, reason, parked, args.max_steps)
         results.append({"reward": total, "steps": steps, "reason": reason,
                         "seed": ep_seed, "lap": info.get("lap", 0), "mean_speed": mean_speed,
-                        "parked": parked, "distance_m": dist, "success": success})
+                        "parked": parked, "distance_m": dist, "success": success,
+                        "mean_throttle": thr_sum / max(steps, 1),
+                        "mean_brake": brk_sum / max(steps, 1)})
         tag = " PARKED(fail)" if parked else ""
         dist_str = "%.2f" % dist if dist is not None else "None"
         print("[rl_eval] ep%d (seed=%d): reward=%.1f steps=%d mean_speed=%.2f distance=%s%s -> %s"
