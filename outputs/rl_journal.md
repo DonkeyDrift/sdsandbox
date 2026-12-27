@@ -1996,3 +1996,30 @@ mycar 环路(donkeycar 部署栈) **无 cte 终止**——车可越界再回,不
 ### 收尾核查
 - 所有自起 sim 均按端口清理；复核 9732 与 9091 均无 LISTEN，`ps` 无残留 `donkey_sim`/`dkcpp`/`rl_eval.py` 进程。
 - 未 commit、未 push；未改模型/ONNX、fork、`rl_train.py`、Unity 或 `TcpCarHandler.cs`（`TcpCarHandler.cs` 的工作区改动为用户原有改动，本轮未触碰）。
+
+## [SPEEDGOV] 低速回归（speed_target=1.0，A 不加 governor 对照 vs B PI，C++ gate4 双域）——PASS（2026-12-27）
+
+### 执行边界、驱动中断留痕与命令
+- 环境：全部为有窗 sim `build/donkey_sim.app/Contents/MacOS/donkey_sim --rl --port 9732`（无 `-nographics`/`-batchmode`，`caffeinate -dims` 包裹），每批全新实例，批间仅按端口 `lsof -nP -tiTCP:9732 -sTCP:LISTEN` TERM 清理（未用 `pkill`）；全程未连接/未触碰 9091。起测前 9732/9091 均无 LISTEN，无 `donkey_sim`/`dkcpp`/`rl_train`/`rl_eval` 进程。
+- **驱动异常留痕（未重跑任何已完成批）**：原 4 批串行脚本 `outputs/speedgov_eval/run_lowspeed_cpp.sh` 作为后台任务 `bash-286julvr` 运行，在 09:50:43 被宿主后台任务约 2h 硬超时强杀（`status=killed, stop_reason=Timed out`，wall 1h59m），连带杀掉正在跑的 B 8100 sim（PID 21562）与 dkcpp——当时 B 8100 推进到 seed 8114（第 15/50 局），stdout 仍在缓冲、`gov_on_1.0_8100x50.log` 为 0 字节（未完成批，原始输出备份 `driver_aborted_1h59_task_output.log`）。A 两批（sim PID 14075 / 17641）在此之前已完整落盘（`dkcpp_exit=0`），未重跑。改用脱离会话任务计时器的 `nohup bash outputs/speedgov_eval/run_lowspeed_B_remaining.sh` 只串行补跑未完成的 B 8100（sim PID 24546，10:34:29 完成）与 B 8200（sim PID 40434，10:56:11 完成），两批均 exit=0。
+- 命令（每批全新 sim）：`build_cpp/dkcpp gate4 --port 9732 --ctl-step 20 --onnx outputs/rl_export/speedcmd_brake.onnx [--speed-governor --gov-kp 1.0 --gov-ki 0.5 --gov-dt 0.02（仅 B）] --speed-target 1.0 --obs-inflight --seed-base <8100|8200> --episodes <50|25> --max-steps 2500`。
+- 模型未改：`outputs/rl_export/speedcmd_brake.onnx` sha256 = `c92d540fdc7e12bdb0a355f6f4a79b8c46765c16889e407f34c58b886c369d1e`（前后一致）。未改代码、未碰 `TcpCarHandler.cs`、未 commit/push（期间 `f3b567e` 由主智能体提交，与本子任务无关）。
+- 日志：A=`outputs/speedgov_eval/gov_off_1.0_8100x50.log`、`gov_off_1.0_8200x25.log`；B=`gov_on_1.0_8100x50.log`、`gov_on_1.0_8200x25.log`。四批 `exit=0`、`gate_pass=null`（target=1.0 时 C++ 代码仅对 1.5 计算布尔门，其余为 null，属预期），全部统计直接解析 `GATE4_JSON` 原始 `per_episode` 字段；汇总产物 `outputs/speedgov_eval/lowspeed_summary.json`（脚本 `analyze_lowspeed.py`）。完整性核查全过：`per_episode` 条数=n、seed 逐一等于 `seed_base+i`、`ctl_step_ms=20`、`max_steps=2500`、`speed_target=1.0`、B 的 `speed_governor=true, kp=1.0, ki=0.5, dt=0.02`。
+
+### C++ gate4 结果（Wilson95 z=1.959964；speed=逐局 mean_speed 的均值）
+
+| 臂 / 域 | n | success (Wilson95) | crash_all (Wilson95) | parked (Wilson95) | mean_speed_all（范围/valid） | laps（均值/局） | 逐局终止原因分布 | mean_throttle / mean_brake |
+|---|---:|---|---|---|---:|---|---|---|
+| A 8100×50 | 50 | 0.98 (49/50) [0.8950, 0.9965] | 0.0 (0/50) [0.0, 0.0713] | 0.02 (1/50) [0.0035, 0.1050] | 1.038321（0.99696–1.07981 / valid 1.039165） | 42（0.84） | max_steps 50（存活非 parked 49 + mean_speed<1.0 1 局）；hit/flipped/stuck/cte 终止全 0 | 0.7407 / 0.5947 |
+| A 8200×25 | 25 | 1.0 (25/25) [0.8668, 1.0] | 0.0 (0/25) [0.0, 0.1332] | 0.0 (0/25) [0.0, 0.1332] | 1.040849（1.00139–1.08239） | 19（0.76） | max_steps 25（全部存活非 parked）；hit/flipped/stuck/cte 终止全 0 | 0.7463 / 0.6000 |
+| **A 合并** | **75** | **0.98667 (74/75)** [0.9283, 0.9976] | **0.0 (0/75)** [0.0, 0.0487] | **0.01333 (1/75)** [0.0024, 0.0717] | **1.039163**（valid 1.039734） | **61（0.813）** | **max_steps 75（74 存活非 parked + 1 局 lowmean parked）** | **0.7426 / 0.5965** |
+| B 8100×50 | 50 | 1.0 (50/50) [0.9287, 1.0] | 0.0 (0/50) [0.0, 0.0713] | 0.0 (0/50) [0.0, 0.0713] | 1.015483（1.00140–1.02866） | 42（0.84） | max_steps 50（全部存活非 parked）；hit/flipped/stuck/cte 终止全 0 | 0.2067 / 0.00569 |
+| B 8200×25 | 25 | 1.0 (25/25) [0.8668, 1.0] | 0.0 (0/25) [0.0, 0.1332] | 0.0 (0/25) [0.0, 0.1332] | 1.015738（1.00127–1.02725） | 19（0.76） | max_steps 25（全部存活非 parked）；hit/flipped/stuck/cte 终止全 0 | 0.2081 / 0.00569 |
+| **B 合并** | **75** | **1.0 (75/75)** [0.9513, 1.0] | **0.0 (0/75)** [0.0, 0.0487] | **0.0 (0/75)** [0.0, 0.0487] | **1.015568**（1.00127–1.02866） | **61（0.813）** | **max_steps 75（全部存活非 parked）** | **0.2072 / 0.00569** |
+
+- 精确 `mean_speed_all`：A 8100=`1.0383205428933513`、A 8200=`1.040849394945156`、A 合并=`1.0391634935772862`；B 8100=`1.0154834483244177`、B 8200=`1.0157377528524025`、B 合并=`1.0155682165004125`。两组 `lowspeed_frac`（|speed|<0.2 帧占比）均值均约 0.0018（起步数帧），B 的逐局 mean_speed 全部落在 1.0013–1.0287（紧贴 1.0 目标，仅约 +1.56% 稳态超调；A 为 0.9970–1.0824，均速高约 +3.92% 且靠持续深刹车 ~0.60 压住）。laps 两组逐域与合并完全相同（42 / 19 / 61，平均每局 0.84 / 0.76 / 0.813 圈）。
+
+### 低速回归判定与口径局限
+- **低速回归：PASS**。预定义判据①合并 `crash_all` 增幅 = 0.0% − 0.0% = **0.00 个百分点 ≤ 5pp**（分域也均 0pp）；判据②新型失效：hit（`hit!="none"`）、flipped、stuck（`stuck_time>2.5s`）计数 A/B 在两域及合并**全部为 0**（A0/B0），不存在「A 没有而 B 反复出现（或任何出现）」的 hit/flipped/stuck 失效，也没有横向越界（cte）终止。`success` 仅如实报告（A 0.9867、B 1.0），不作低速硬判。
+- **`parked` / `success` 在 target=1.0 的口径局限**：C++ `run_episode` 里 `parked = (mean_speed < 1.0)`（JSON `park_epsilon=1.0`），即「整局平均速度是否低于 1.0 m/s」，而非物理静止判据。target=1.0 时该阈值恰好等于目标速度：A 唯一被判 parked（也是唯一 success=false）的局是 seed=8103 ep3，跑满 2500 步、`lap=1`、`mean_speed=0.996959`（仅比阈值低 0.003 m/s）、`lowspeed_frac=0.002`（仅约 5/2500 帧近零速），全程在正常行驶而非停车。因此低速回归不以 parked/success 硬判，而看 crash、hit/flipped/stuck 实测分布与 mean_speed/laps/lowspeed_frac。
+- 收尾核查：4 批自起 sim 均已按 9732 端口清理；复核 9732 与 9091 均无 LISTEN，`ps` 无残留 `donkey_sim`/`dkcpp`/`rl_train`/`rl_eval`/`run_lowspeed` 进程。

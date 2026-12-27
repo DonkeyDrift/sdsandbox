@@ -198,3 +198,10 @@ python3 src/rl_eval.py --model outputs/rl_speedcmd_brake.zip --port 9732 \
 
 **边界**:Python 录帧是独立 sim 实例上的独立 episode,**不是 C++ `dkcpp` 原局的画面/轨迹**,
 仅供蒙太奇视觉复核,不参与也不改变 C++ `GATE4_JSON` 门判定。
+
+低速回归(`speed_target=1.0`,A 不开 PI 对照 vs B 开 PI `kp=1.0/ki=0.5/dt=0.02`,双域合并各 75 局)
+**PASS**:两臂 `crash_all` 均为 **0**(0/75,增幅 0pp);B **75/75 跑满 2500 步**、`mean_speed_all=1.01557`,
+与 A 的 **laps 均为 61**(分域 42/19 相同);两臂 `hit/flipped/stuck` 终止计数全 0,无横向越界新失效。
+口径说明:A 有 1 局(seed 8103)满步实驾但 `mean_speed=0.996959` 略低于 C++ `parked` 阈值 1.0 而被标 parked
+(`lowspeed_frac=0.002`),故 `success`(A 74/75、B 75/75)在 target=1.0 不作低速硬判,判据看 crash 与
+hit/flipped/stuck 实测分布。
