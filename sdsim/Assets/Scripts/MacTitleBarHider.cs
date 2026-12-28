@@ -43,6 +43,7 @@ namespace DonkeySimUpdate
         private static extern void SendMessageBool(IntPtr receiver, IntPtr selector, [MarshalAs(UnmanagedType.I1)] bool value);
 
         [DllImport(ObjCLibrary, EntryPoint = "objc_msgSend")]
+        [return: MarshalAs(UnmanagedType.I1)]
         private static extern bool SendMessageBoolResult(IntPtr receiver, IntPtr selector);
 
         private const ulong Titled = 1UL << 0;
@@ -67,7 +68,18 @@ namespace DonkeySimUpdate
         }
 
         [DllImport(ObjCLibrary, EntryPoint = "objc_msgSend_stret")]
-        private static extern NSRect SendMessageRect(IntPtr receiver, IntPtr selector);
+        private static extern NSRect SendMessageRectStret(IntPtr receiver, IntPtr selector);
+
+        [DllImport(ObjCLibrary, EntryPoint = "objc_msgSend")]
+        private static extern NSRect SendMessageRectArm64(IntPtr receiver, IntPtr selector);
+
+        private static NSRect SendRect(IntPtr receiver, IntPtr selector)
+        {
+            return System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture ==
+                   System.Runtime.InteropServices.Architecture.X64
+                ? SendMessageRectStret(receiver, selector)
+                : SendMessageRectArm64(receiver, selector);
+        }
 
         [DllImport(ObjCLibrary, EntryPoint = "objc_msgSend")]
         private static extern void SendMessageRectBool(IntPtr receiver, IntPtr selector,
@@ -221,11 +233,13 @@ namespace DonkeySimUpdate
 
         private static void CenterOnVisibleScreen(IntPtr window)
         {
-            IntPtr screen = SendMessage(ObjcGetClass("NSScreen"), SelRegisterName("mainScreen"));
+            IntPtr screen = SendMessage(window, SelRegisterName("screen"));
+            if (screen == IntPtr.Zero)
+                screen = SendMessage(ObjcGetClass("NSScreen"), SelRegisterName("mainScreen"));
             if (screen == IntPtr.Zero)
                 return;
 
-            NSRect visible = SendMessageRect(screen, SelRegisterName("visibleFrame"));
+            NSRect visible = SendRect(screen, SelRegisterName("visibleFrame"));
             double width = visible.width * 0.96;
             double height = visible.height * 0.96;
             NSRect frame = new NSRect(
@@ -246,7 +260,7 @@ namespace DonkeySimUpdate
                 IntPtr button = SendMessageIndex(window, buttonSelector, buttonType);
                 if (button == IntPtr.Zero)
                     continue;
-                NSRect frame = SendMessageRect(button, frameSelector);
+                NSRect frame = SendRect(button, frameSelector);
                 SendMessagePoint(button, setOriginSelector,
                     new NSPoint(frame.x + 12.0, frame.y - 6.0));
             }

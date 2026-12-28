@@ -15,7 +15,7 @@ public static class DonkeyUIInstaller
 
     private static void ConfigureWindow()
     {
-        if (Application.isBatchMode)
+        if (Application.isBatchMode || Application.platform == RuntimePlatform.OSXPlayer)
             return;
         string[] args = Environment.GetCommandLineArgs();
         for (int i = 0; i < args.Length; i++)
