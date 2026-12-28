@@ -125,6 +125,12 @@ public class GlobalStateEditor : MonoBehaviour
         get { return versionCheck != null ? versionCheck.latest : ""; }
     }
 
+    public bool glassSidebar
+    {
+        get { return GlobalState.glassSidebar; }
+        set { GlobalState.glassSidebar = value; }
+    }
+
     private VersionCheck versionCheck;
 
     private void Awake()
@@ -175,6 +181,7 @@ public class GlobalStateEditor : MonoBehaviour
         PlayerPrefs.SetInt("useSeed", useSeed ? 1 : 0);
         PlayerPrefs.SetString("privateKey", privateKey);
         PlayerPrefs.SetString("log_path", GlobalState.log_path);
+        PlayerPrefs.SetInt("glassSidebar", glassSidebar ? 1 : 0);
         PlayerPrefs.Save();
     }
 
@@ -201,6 +208,7 @@ public class GlobalStateEditor : MonoBehaviour
         useSeed = PlayerPrefs.GetInt("useSeed", useSeed ? 1 : 0) == 1;
         privateKey = PlayerPrefs.GetString("privateKey", Random.Range(10000000, 99999999).ToString());
         GlobalState.log_path = PlayerPrefs.GetString("log_path", GlobalState.log_path);
+        glassSidebar = PlayerPrefs.GetInt("glassSidebar", glassSidebar ? 1 : 0) == 1;
         additionnalContentPath = Application.streamingAssetsPath;
     }
 

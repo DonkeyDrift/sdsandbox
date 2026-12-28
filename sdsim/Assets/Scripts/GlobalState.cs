@@ -18,6 +18,7 @@ public static class GlobalState
     // should we create a car even though we don't have a network client?
     public static bool bCreateCarWithoutNetworkClient = false;
     public static string log_path = "default";
+    public static bool glassSidebar = Application.platform == RuntimePlatform.OSXPlayer;
     public static bool extendedTelemetry = true;
     public static bool generateTrees = true;
     public static bool generateRandomCones = true;
